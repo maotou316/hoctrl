@@ -196,7 +196,10 @@ def check_no_public_secret(project_dir):
     for name in ('HOBAN_MQTT_SECRET', 'HOBAN_MQTT_SHARED_PASS'):
         if name not in text:
             continue
-        # fail-closed：看得懂而且確定是空字串才放行，看不懂的寫法一律當成有值
+        # fail-closed：看得懂而且確定是空字串才放行，看不懂的寫法一律當成有值。
+        # 名稱出現超過一次（#undef 後重新定義、#ifdef 分支…）也當成有值：只看第一個 #define 會被繞過
+        if text.count(name) != 1:
+            return (f"{path} 的 {name} 出現不只一次，無法確定是否為空，視為有值")
         m = re.search(r'^\s*#\s*define\s+' + name + r'\s+"([^"]*)"\s*$', text, re.MULTILINE)
         if not m or m.group(1).strip():
             return (f"{path} 的 {name} 有值，編出來的 .bin 含秘密值，"
