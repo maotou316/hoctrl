@@ -244,7 +244,7 @@ bool authFailure = (lastWifiDisconnectReason == 202 || lastWifiDisconnectReason 
 分支被設為 true，`loop()` 裡沒有任何 fallback。SSID 被改掉或 AP 永久消失時，
 唯一的復原手段是實體長按 5 秒。
 
-`CLAUDE.md` 寫的「AP 模式：當 WiFi 未連線時自動啟動」對 hoRelay2 **不成立**——
+`AGENTS.md` 寫的「AP 模式：當 WiFi 未連線時自動啟動」對 hoRelay2 **不成立**——
 它連 `WebServer.h` 都沒 include。那是 hoRelay1 的行為，文件宣稱了一條 relay2 裡不存在的路徑。
 
 未處理的理由：讓設備自己進配對模式會停止 WiFi 重連（`loop()` 開頭的 `if (bleConfigMode) return;`），
