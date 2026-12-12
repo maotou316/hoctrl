@@ -1173,6 +1173,10 @@ def upload_to_holucam(bin_path, model, version):
             parsed = {}
         code, message = _holucam_error_detail(e.code, parsed)
         print_color(f"⚠ HoLuCam 上傳失敗：HTTP {e.code} {code}：{message}", Colors.YELLOW)
+        if e.code == 409:
+            # 後台這個版號已經有不同內容的檔（版號不可變）。改傳 GitHub 會讓同一個版號在兩處內容不同，直接中止。
+            print_color("❌ 同一個版號不能換內容，請確認版號後重新發版", Colors.RED)
+            sys.exit(1)
         return None
     except Exception as e:
         # 只印例外類別名稱，避免帶出 Authorization header（見 register_holucam_backend）
