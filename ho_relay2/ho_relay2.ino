@@ -13,8 +13,26 @@
 #include <esp_wifi.h>          // ESP32 WiFi 底層 API（PMF 設定等）
 #include <MD5Builder.h>         // 隨身 WiFi 管理頁的 HTTP Digest 認證
 #include <base64.h>             // reqproc 方案隨身 WiFi 的登入密碼要 Base64
+#include <time.h>               // NTP 對時（自架 broker 的 TLS 驗證憑證效期要用）
+#include "mbedtls/md.h"         // 自架 broker 專屬密碼：HMAC-SHA256
+#include "mbedtls/base64.h"
 
-const char* firmwareVersion = "1.12.4"; // 當前韌體版本
+// ── 自架 broker 的秘密值（不進版控）──
+// secrets.h 已被 .gitignore 排除，格式見 secrets.h.example，真值向管理員索取。
+// 沒有這個檔案時照樣編得過，只是自架 broker 整台跳過，直接用公共 broker。
+// 【repo 是公開的】秘密值不可出現在 repo、PR、issue 或公開的 release 檔案裡，
+// 含這兩個值的 .bin 也不可放到公開網址（publish.py 會擋，見其 secrets 檢查）。
+#if __has_include("secrets.h")
+#include "secrets.h"
+#endif
+#ifndef HOBAN_MQTT_SECRET
+#define HOBAN_MQTT_SECRET ""
+#endif
+#ifndef HOBAN_MQTT_SHARED_PASS
+#define HOBAN_MQTT_SHARED_PASS ""
+#endif
+
+const char* firmwareVersion = "1.13.0"; // 當前韌體版本
 // uPesy ESP32 WROOM DevKit
 // LED 閃爍模式定義
 const unsigned long SHORT_BLINK = 200;  // 短閃持續時間 (毫秒)
@@ -186,27 +204,89 @@ char password[32] = "94051311";
 
 // 自訂 MQTT 伺服器設定（透過 App 配置，儲存在 EEPROM）
 char mqttServer[32] = "";
-char mqttUsername[16] = "";
-char mqttPassword[16] = "";
+// 1.13.0 起由 16 放大到 64 bytes（EEPROM 位址表見 EE_LAYOUT_VER 一帶）
+char mqttUsername[64] = "";
+char mqttPassword[64] = "";
 int mqttPort = 1883;
 
-// 預設 MQTT 伺服器清單（與 Flutter App 一致）
+// 預設 MQTT 伺服器清單
 struct MqttServerConfig {
   const char* server;
   int port;
-  const char* username;
-  const char* password;
+  bool tls;         // true → WiFiClientSecure（驗 ISRG Root X1），false → 明文 WiFiClient
+  bool selfHosted;  // true → 用每台專屬帳密（被拒時退共用帳號 device）
 };
 
-// 與 App multi_mqtt_service.dart 一致；broker.hoban.tw 2026-09-19 移除（帳密佔位符）
+// 1.13.0：加回自架 broker.hoban.tw（第一順位，8883 TLS、每台專屬帳密）。
+// mqtt.eclipseprojects.io（長期不回應）與 broker.hivemq.com（握手約 9 秒、常逾時）移除，
+// 斷線重連時它們只會拖時間。App 端 multi_mqtt_service.dart 另案同步。
 const MqttServerConfig DEFAULT_SERVERS[] = {
-  {"mqttgo.io",               1883, NULL,         NULL},
-  {"mqtt.eclipseprojects.io", 1883, NULL,         NULL},
-  {"broker.emqx.io",          1883, NULL,         NULL},
-  {"broker.hivemq.com",       1883, NULL,         NULL},
+  {"broker.hoban.tw", 8883, true,  true},
+  {"mqttgo.io",       1883, false, false},
+  {"broker.emqx.io",  1883, false, false},
 };
 const int DEFAULT_SERVER_COUNT = sizeof(DEFAULT_SERVERS) / sizeof(DEFAULT_SERVERS[0]);
-int currentServerIndex = 0;  // 當前連接的預設伺服器索引
+int currentServerIndex = 0;  // 最近一次連上的預設伺服器索引
+
+// 自架 broker 的帳號：專屬帳號＝getDeviceId()；共用備援帳號＝device
+const char* const SHARED_MQTT_USER = "device";
+char ownMqttPassword[33] = "";  // setup() 依 HOBAN_MQTT_SECRET 推導，空字串代表沒有秘密值
+
+// 目前連線用的是哪一種帳號，status／server_changed 的 "cred" 欄位直接用它。
+// 刻意用 uint8_t 常數而不是 enum：Arduino 自動產生的函式原型會插在檔案第一個函式之前，
+// 那時 enum 還沒宣告，參數型別用 enum 會編譯失敗。
+const uint8_t CRED_PUBLIC = 0;  // 公共 broker（自訂伺服器也算這一類）
+const uint8_t CRED_OWN    = 1;  // 自架 broker、每台專屬帳號
+const uint8_t CRED_SHARED = 2;  // 自架 broker、共用帳號 device
+uint8_t activeCred = CRED_PUBLIC;
+const char* credModeName(uint8_t m) {
+  switch (m) {
+    case CRED_OWN:    return "own";
+    case CRED_SHARED: return "shared";
+    default:          return "public";
+  }
+}
+
+// ISRG Root X1（Let's Encrypt 根憑證，效期到 2035-06-04）。
+// SHA-256 指紋 96:BC:EC:06:26:49:76:F3:74:60:77:9A:CF:28:C5:A7:CF:E8:A3:C0:AA:E1:1A:8F:FC:EE:05:C0:BD:DF:08:C6
+// 【只釘根憑證】中繼與葉憑證約 60 天換一次，釘了就會在某天突然全部連不上。
+const char ISRG_ROOT_X1_PEM[] PROGMEM = R"PEM(-----BEGIN CERTIFICATE-----
+MIIFazCCA1OgAwIBAgIRAIIQz7DSQONZRGPgu2OCiwAwDQYJKoZIhvcNAQELBQAw
+TzELMAkGA1UEBhMCVVMxKTAnBgNVBAoTIEludGVybmV0IFNlY3VyaXR5IFJlc2Vh
+cmNoIEdyb3VwMRUwEwYDVQQDEwxJU1JHIFJvb3QgWDEwHhcNMTUwNjA0MTEwNDM4
+WhcNMzUwNjA0MTEwNDM4WjBPMQswCQYDVQQGEwJVUzEpMCcGA1UEChMgSW50ZXJu
+ZXQgU2VjdXJpdHkgUmVzZWFyY2ggR3JvdXAxFTATBgNVBAMTDElTUkcgUm9vdCBY
+MTCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBAK3oJHP0FDfzm54rVygc
+h77ct984kIxuPOZXoHj3dcKi/vVqbvYATyjb3miGbESTtrFj/RQSa78f0uoxmyF+
+0TM8ukj13Xnfs7j/EvEhmkvBioZxaUpmZmyPfjxwv60pIgbz5MDmgK7iS4+3mX6U
+A5/TR5d8mUgjU+g4rk8Kb4Mu0UlXjIB0ttov0DiNewNwIRt18jA8+o+u3dpjq+sW
+T8KOEUt+zwvo/7V3LvSye0rgTBIlDHCNAymg4VMk7BPZ7hm/ELNKjD+Jo2FR3qyH
+B5T0Y3HsLuJvW5iB4YlcNHlsdu87kGJ55tukmi8mxdAQ4Q7e2RCOFvu396j3x+UC
+B5iPNgiV5+I3lg02dZ77DnKxHZu8A/lJBdiB3QW0KtZB6awBdpUKD9jf1b0SHzUv
+KBds0pjBqAlkd25HN7rOrFleaJ1/ctaJxQZBKT5ZPt0m9STJEadao0xAH0ahmbWn
+OlFuhjuefXKnEgV4We0+UXgVCwOPjdAvBbI+e0ocS3MFEvzG6uBQE3xDk3SzynTn
+jh8BCNAw1FtxNrQHusEwMFxIt4I7mKZ9YIqioymCzLq9gwQbooMDQaHWBfEbwrbw
+qHyGO0aoSCqI3Haadr8faqU9GY/rOPNk3sgrDQoo//fb4hVC1CLQJ13hef4Y53CI
+rU7m2Ys6xt0nUW7/vGT1M0NPAgMBAAGjQjBAMA4GA1UdDwEB/wQEAwIBBjAPBgNV
+HRMBAf8EBTADAQH/MB0GA1UdDgQWBBR5tFnme7bl5AFzgAiIyBpY9umbbjANBgkq
+hkiG9w0BAQsFAAOCAgEAVR9YqbyyqFDQDLHYGmkgJykIrGF1XIpu+ILlaS/V9lZL
+ubhzEFnTIZd+50xx+7LSYK05qAvqFyFWhfFQDlnrzuBZ6brJFe+GnY+EgPbk6ZGQ
+3BebYhtF8GaV0nxvwuo77x/Py9auJ/GpsMiu/X1+mvoiBOv/2X/qkSsisRcOj/KK
+NFtY2PwByVS5uCbMiogziUwthDyC3+6WVwW6LLv3xLfHTjuCvjHIInNzktHCgKQ5
+ORAzI4JMPJ+GslWYHb4phowim57iaztXOoJwTdwJx4nLCgdNbOhdjsnvzqvHu7Ur
+TkXWStAmzOVyyghqpZXjFaH3pO3JLF+l+/+sKAIuvtd7u+Nxe5AW0wdeRlN8NwdC
+jNPElpzVmbUq4JUagEiuTDkHzsxHpFKVK7q4+63SM1N95R1NbdWhscdCb+ZAJzVc
+oyi3B43njTOQ5yOf+1CceWxG1bQVs5ZufpsMljq4Ui0/1lvh+wjChP4kqKOJ2qxq
+4RgqsahDYVvTH9w7jXbyLeiNdd8XM2w9U/t7y0Ff/9yi0GE44Za4rF2LN9d11TPA
+mRGunUHBcnWEvgJBQl9nJEiU0Zsnvgc/ubhPgXRR4Xq37Z0j4r7g1SgEEzwxA57d
+emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
+-----END CERTIFICATE-----
+)PEM";
+
+// TLS 握手約佔 40 KB heap；低於這個值就不試 TLS，直接跳過（留給公共 broker 連線用）
+const uint32_t TLS_MIN_FREE_HEAP = 60000;
+// 連在公共 broker 或自架共用帳號時，多久試一次「回到自架／改回專屬帳號」
+const unsigned long SELFHOST_RETURN_PROBE_MS = 10UL * 60UL * 1000UL;
 
 bool useCustomServer = false;       // 是否使用自訂伺服器
 
@@ -219,8 +299,11 @@ bool useCustomServer = false;       // 是否使用自訂伺服器
 // 指向的都是持久儲存（DEFAULT_SERVERS 的字串常數或全域 mqttServer 陣列），不會懸空。
 const char* activeMqttServer = nullptr;
 
-WiFiClient espClient; // MQTT 客戶端
-PubSubClient mqttClient(espClient);
+// MQTT 底層連線：公共 broker 用明文 plainClient，自架（與 port 8883 的自訂伺服器）用 tlsClient。
+// 每次連線前由 prepareMqttClient() 把兩個都 stop() 掉再 setClient()，不會殘留舊連線。
+WiFiClient plainClient;
+WiFiClientSecure tlsClient;
+PubSubClient mqttClient(plainClient);
 
 // 韌體更新相關
 bool isUpdating = false;
@@ -250,8 +333,9 @@ void waitForResetConfirm();
 void checkStuckButtons();
 bool anyResetButtonPressed();
 void publishStatus();
-void smartConnectStep();
+bool smartConnectStep();
 void resetMqttProbe();
+void startNextMqttRoundAfter(int index);
 void detectBatterySense();
 bool isResetButtonPressed();
 void updateBatteryReading();
@@ -276,15 +360,41 @@ void applyWiFiPowerSettings();
 // useCustomServer / mqttUsername / mqttPort 全部維持原位，升級後照常運作；
 // 只有 mqttPassword 需要重設 —— 而它本來就是壞的（超過 12 字元必定讀錯），
 // 搬移是把一份不可靠的資料換成可靠的，不是把好資料弄丟。
-const int EEPROM_SIZE      = 160;
-const int EE_SSID          = 0;    // 0~31    SSID (32)
-const int EE_PASSWORD      = 32;   // 32~63   WiFi 密碼 (32)
-const int EE_MQTT_SERVER   = 64;   // 64~95   MQTT 伺服器 (32)
-const int EE_USE_CUSTOM    = 96;   // 96      是否使用自訂伺服器 (1)
-                                   // 97      保留（未使用）
-const int EE_MQTT_USER     = 98;   // 98~113  MQTT 帳號 (16)
-const int EE_MQTT_PORT     = 126;  // 126~127 MQTT Port (2)
-const int EE_MQTT_PASSWORD = 130;  // 130~145 MQTT 密碼 (16)
+//
+// 【1.13.0：帳密放大到 64 bytes，舊欄位一格都不搬】
+// 0~145 的位置與 1.12.x 完全相同（OTA 升級後 WiFi、自訂伺服器照常讀得到），
+// 新的 64 bytes 帳密放在 160 之後，並用 EE_LAYOUT_VER 標記「新欄位已經有效」。
+// 舊的 16 bytes 欄位繼續同步寫入前 15 字元 + 結尾 0，降版回 1.12.x 時至少讀得回短帳密。
+//
+// 放大 EEPROM.begin() 的 size 不會弄丟資料：core 3.3.11 EEPROM.cpp 的 begin()
+// 在 size 變大時先讀出整個舊 blob、再以 0xFF 補齊新長度寫回（"Expanding EEPROM"）。
+//
+//   位址       內容
+//   0~31      SSID (32)
+//   32~63     WiFi 密碼 (32)
+//   64~95     自訂 MQTT 伺服器 (32)
+//   96        是否使用自訂伺服器 (1)
+//   97        保留（未使用）
+//   98~113    舊 MQTT 帳號 (16，1.13.0 起只供降版)
+//   126~127   MQTT Port (2)
+//   130~145   舊 MQTT 密碼 (16，1.13.0 起只供降版)
+//   160       佈局版號，0x13 = 下面兩個 64 bytes 欄位有效
+//   161~224   MQTT 帳號 (64)
+//   225~288   MQTT 密碼 (64)
+const int EEPROM_SIZE        = 320;
+const int EE_SSID            = 0;
+const int EE_PASSWORD        = 32;
+const int EE_MQTT_SERVER     = 64;
+const int EE_USE_CUSTOM      = 96;
+const int EE_MQTT_USER       = 98;   // 舊 16 bytes
+const int EE_MQTT_PORT       = 126;
+const int EE_MQTT_PASSWORD   = 130;  // 舊 16 bytes
+const int EE_LAYOUT_VER      = 160;
+const uint8_t EE_LAYOUT_MAGIC = 0x13;
+const int EE_MQTT_USER64     = 161;
+const int EE_MQTT_PASSWORD64 = 225;
+const int LEGACY_CRED_LEN    = 16;
+const int CRED_LEN           = 64;
 
 // WiFi 設定相關函數實作
 void saveWiFiConfig() {
@@ -298,10 +408,17 @@ void saveWiFiConfig() {
   for (int i = 0; i < 32; i++) {
     EEPROM.write(EE_MQTT_SERVER + i, mqttServer[i]);
   }
-  // 儲存 MQTT 認證資訊
-  for (int i = 0; i < 16; i++) {
-    EEPROM.write(EE_MQTT_USER + i, mqttUsername[i]);
-    EEPROM.write(EE_MQTT_PASSWORD + i, mqttPassword[i]);
+  // 儲存 MQTT 認證資訊（新欄位 64 bytes）
+  for (int i = 0; i < CRED_LEN; i++) {
+    EEPROM.write(EE_MQTT_USER64 + i, mqttUsername[i]);
+    EEPROM.write(EE_MQTT_PASSWORD64 + i, mqttPassword[i]);
+  }
+  EEPROM.write(EE_LAYOUT_VER, EE_LAYOUT_MAGIC);
+  // 舊欄位只寫前 15 字元 + 結尾 0（給降版用；超過 15 字元的帳密降版後本來就不可能對）
+  for (int i = 0; i < LEGACY_CRED_LEN; i++) {
+    bool last = (i == LEGACY_CRED_LEN - 1);
+    EEPROM.write(EE_MQTT_USER + i, last ? 0 : mqttUsername[i]);
+    EEPROM.write(EE_MQTT_PASSWORD + i, last ? 0 : mqttPassword[i]);
   }
   // 儲存 MQTT Port (2 bytes)
   EEPROM.write(EE_MQTT_PORT, mqttPort & 0xFF);            // 低位元組
@@ -339,9 +456,22 @@ void loadWiFiConfig() {
     mqttServer[i] = EEPROM.read(EE_MQTT_SERVER + i);
   }
   // 讀取 MQTT 認證資訊
-  for (int i = 0; i < 16; i++) {
-    mqttUsername[i] = EEPROM.read(EE_MQTT_USER + i);
-    mqttPassword[i] = EEPROM.read(EE_MQTT_PASSWORD + i);
+  memset(mqttUsername, 0, sizeof(mqttUsername));
+  memset(mqttPassword, 0, sizeof(mqttPassword));
+  bool layoutCurrent = (EEPROM.read(EE_LAYOUT_VER) == EE_LAYOUT_MAGIC);
+  if (layoutCurrent) {
+    for (int i = 0; i < CRED_LEN; i++) {
+      mqttUsername[i] = EEPROM.read(EE_MQTT_USER64 + i);
+      mqttPassword[i] = EEPROM.read(EE_MQTT_PASSWORD64 + i);
+    }
+  } else {
+    // 1.12.x 以前的 EEPROM：帳密只在舊的 16 bytes 欄位，讀出來後搬到新欄位（一次性）
+    for (int i = 0; i < LEGACY_CRED_LEN; i++) {
+      mqttUsername[i] = EEPROM.read(EE_MQTT_USER + i);
+      mqttPassword[i] = EEPROM.read(EE_MQTT_PASSWORD + i);
+    }
+    mqttUsername[LEGACY_CRED_LEN - 1] = '\0';
+    mqttPassword[LEGACY_CRED_LEN - 1] = '\0';
   }
   // 讀取 MQTT Port (2 bytes)
   mqttPort = EEPROM.read(EE_MQTT_PORT) | (EEPROM.read(EE_MQTT_PORT + 1) << 8);
@@ -353,8 +483,19 @@ void loadWiFiConfig() {
   ssid[31] = '\0';
   password[31] = '\0';
   mqttServer[31] = '\0';
-  mqttUsername[15] = '\0';
-  mqttPassword[15] = '\0';
+  mqttUsername[CRED_LEN - 1] = '\0';
+  mqttPassword[CRED_LEN - 1] = '\0';
+
+  if (!layoutCurrent) {
+    // 只寫新欄位與版號，其他位置不動（saveWiFiConfig() 也會重寫舊欄位，這裡不需要）
+    for (int i = 0; i < CRED_LEN; i++) {
+      EEPROM.write(EE_MQTT_USER64 + i, mqttUsername[i]);
+      EEPROM.write(EE_MQTT_PASSWORD64 + i, mqttPassword[i]);
+    }
+    EEPROM.write(EE_LAYOUT_VER, EE_LAYOUT_MAGIC);
+    EEPROM.commit();
+    Serial.println("EEPROM 佈局升級：MQTT 帳密已搬到 64 bytes 新欄位（只會發生一次）");
+  }
 
   Serial.printf("已從 EEPROM 載入 WiFi 設定: %s\n", ssid);
 }
@@ -1714,16 +1855,11 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
       // 改成只斷線並把探測狀態歸零，剩下的交給 loop() 的 smartConnectStep()
       // 依 MQTT_RETRY_INTERVAL_MS 的節奏一次試一台。
       //
-      // 【必須順手推進 currentServerIndex】只做 resetMqttProbe() 是不夠的：
-      // 它把 mqttProbeOffset 歸零，而下一次 smartConnectStep() 試的就是
-      // (currentServerIndex + 0)，也就是剛剛那一台。本輪又拿掉了「<1 秒才接受」
-      // 的門檻，於是那次重連必定成功 —— 指令就再也換不掉伺服器，變成原地重連。
+      // 【必須順手把起點推到下一台】只做 resetMqttProbe() 是不夠的：下一輪又會從
+      // 第一順位（通常就是剛剛那一台）開始、而且必定連得上 —— 指令就變成原地重連。
+      // 起點只推這一輪，連上之後 mqttRoundStart 會回到 0（自架第一順位）。
       Serial.println("收到重新測試伺服器命令，換下一台並交由 loop 逐台重試");
-      mqttClient.disconnect();
-      resetMqttProbe();
-      currentServerIndex = (currentServerIndex + 1) % DEFAULT_SERVER_COUNT;
-      Serial.printf("下一輪從 [%d] %s 開始\n",
-                    currentServerIndex, DEFAULT_SERVERS[currentServerIndex].server);
+      startNextMqttRoundAfter(currentServerIndex);
     } else if (message.startsWith("update:")) {
       // 解析更新命令
       // 容量要放得下 version + url（GitHub Release 網址近百字元）+ md5(32)，
@@ -1854,6 +1990,10 @@ void setup()
 
   const char* deviceId = getDeviceId();  // 獲取設備 ID
 
+  // 自架 broker 的專屬密碼（由 secrets.h 的秘密值推導），順便用測試向量自檢演算法
+  initSelfHostedCredentials();
+  printHeap("開機");
+
   // 配置 WiFi 設定以提高穩定性
   Serial.println("=== 初始化 WiFi 設定 ===");
   WiFi.onEvent(onWiFiEvent);     // 註冊 WiFi 事件回調（取得斷線原因碼）
@@ -1883,6 +2023,17 @@ void setup()
     // 只有在成功連接到 WiFi 時才使用智慧連接
     if (WiFi.status() == WL_CONNECTED)
     {
+      // 先給 NTP 最多 3 秒：對得到時間就能直接連自架 broker（TLS），
+      // 省掉「先連公共 broker、幾秒後又換到自架」的一次切換。等不到也沒關係，
+      // 照常先連公共 broker，對時完成後由 maybeReturnToSelfHosted() 換過去。
+      ensureNtpStarted();
+      unsigned long ntpWaitStart = millis();
+      while (!isTimeReady() && millis() - ntpWaitStart < 3000) {
+        if (anyResetButtonPressed()) waitForResetConfirm();
+        delay(100);
+      }
+      Serial.printf("NTP：%s（等了 %lu ms）\n", isTimeReady() ? "已對時" : "尚未對時，先連公共 broker",
+                    millis() - ntpWaitStart);
       smartConnect();  // 使用智慧連接取代 connectToMQTT()
     }
   } else {
@@ -2146,13 +2297,17 @@ void loop()
   unsigned long nowMqtt = millis();
 
   if (WiFi.status() == WL_CONNECTED) {
+    ensureNtpStarted();  // 只有第一次會真的啟動，之後 SNTP 在背景自己跑
+
     if (!mqttClient.connected()) {
+      onMqttLost();  // 下次連上後重新排定「回到自架」的探測
       // nextMqttAttemptAt == 0 代表「從未設定過」，直接放行。
       // 少了這個哨兵，開機超過 24.8 天後 (long)(now - 0) 會是負數，
       // 條件永遠不成立 → MQTT 斷線後再也不重連。
       bool mqttAttemptAllowed =
           (nextMqttAttemptAt == 0) || ((long)(nowMqtt - nextMqttAttemptAt) >= 0);
       if (mqttAttemptAllowed) {
+        printHeap("MQTT 重連前");
         smartConnectStep();
         // 時間戳在阻塞呼叫「之後」才取，理由同 WiFi 區段。
         unsigned long afterMqtt = millis();
@@ -2164,6 +2319,11 @@ void loop()
 
       // 隨身 WiFi 電量（對 WiFi 閘道發 HTTP，內部自帶限頻：讀到過 60 秒、沒讀到過 10 分鐘）
       pollMifi();
+
+      // 連在公共 broker／自架共用帳號時，定期試著回到「自架＋專屬帳號」（內部自帶限頻）。
+      // 決定要換時它會 disconnect()，下一圈就走上面的重連分支。
+      maybeReturnToSelfHosted();
+      if (!mqttClient.connected()) return;
 
       // 每 3 秒發送一次保持連線的狀態更新（帶伺服器資訊）
       if (nowMqtt - lastKeepAlive > 3000) {
@@ -2509,10 +2669,13 @@ void publishStatus() {
   wifi["rssi"] = WiFi.RSSI();
   wifi["ip"] = WiFi.localIP().toString();
   
+  doc["server"] = activeMqttServer ? activeMqttServer : "";
+  doc["cred"] = credModeName(activeCred);  // own／shared／public，後台用來追蹤升級進度
+
   // 設備狀態
   JsonObject device = doc.createNestedObject("device");
   device["relay"] = relayState ? 1 : 0;
-  // device["free_heap"] = ESP.getFreeHeap();
+  device["free_heap"] = ESP.getFreeHeap();  // 1.13.0 起：長時間觀察 TLS 有沒有漏記憶體
 
   if (isUpdating) {
     device["update_progress"] = updateProgress;
@@ -2544,7 +2707,7 @@ void publishStatus() {
   Serial.print("發布狀態: ");
   Serial.println(buffer);
   Serial.print("MQTT 伺服器: ");
-  Serial.println(mqttServer);
+  Serial.println(activeMqttServer ? activeMqttServer : "(未連線)");
   Serial.print("發布狀態: ");
   Serial.println(publishSuccess ? "成功" : "失敗");
   
@@ -2570,6 +2733,7 @@ void publishStatusWithServer(const char* server) {
   doc["version"] = firmwareVersion;
   doc["model"] = deviceModel;
   doc["server"] = server;  // 加入伺服器資訊
+  doc["cred"] = credModeName(activeCred);  // own／shared／public
   doc["timestamp"] = millis() / 1000;
 
   // WiFi 資訊
@@ -2582,6 +2746,7 @@ void publishStatusWithServer(const char* server) {
   // 設備狀態
   JsonObject device = doc.createNestedObject("device");
   device["relay"] = relayState ? 1 : 0;
+  device["free_heap"] = ESP.getFreeHeap();
 
   if (isUpdating) {
     device["update_progress"] = updateProgress;
@@ -2604,6 +2769,170 @@ void publishStatusWithServer(const char* server) {
   }
 }
 
+// ══ 自架 broker（broker.hoban.tw）相關工具 ══
+
+// NTP 對時：TLS 要驗憑證效期，時間不對就一定握手失敗，所以沒對時前不試 TLS。
+// configTime() 只是啟動背景 SNTP，不會阻塞；之後 SNTP 會自己定期重新對時。
+static bool ntpStarted = false;
+void ensureNtpStarted() {
+  if (ntpStarted || WiFi.status() != WL_CONNECTED) return;
+  configTime(0, 0, "time.stdtime.gov.tw", "pool.ntp.org", "time.google.com");
+  ntpStarted = true;
+  Serial.println("NTP：已啟動背景對時");
+}
+
+bool isTimeReady() {
+  return time(nullptr) > 1700000000;  // 2023-11 之後才算對過時（開機預設是 1970）
+}
+
+void printHeap(const char* tag) {
+  Serial.printf("[heap] %s：free %u bytes，歷史最低 %u bytes\n",
+                tag, (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap());
+}
+
+// 專屬密碼 = base64url( HMAC-SHA256(secret, "holucam-mqtt-v1:" + user) ) 取前 32 字元。
+// secret 當 ASCII 位元組直接用，不做 hex 解碼；base64url 是 + → -、/ → _、去掉 =。
+// 32 bytes 的 base64 是 44 字元（最後一個是 =），前 32 字元不會碰到 =。
+bool deriveMqttPassword(const char* secret, const char* user, char out[33]) {
+  out[0] = '\0';
+  if (!secret || !secret[0] || !user || !user[0]) return false;
+
+  char msg[96];
+  int msgLen = snprintf(msg, sizeof(msg), "holucam-mqtt-v1:%s", user);
+  if (msgLen <= 0 || msgLen >= (int)sizeof(msg)) return false;
+
+  uint8_t mac[32];
+  const mbedtls_md_info_t* info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+  if (!info) return false;
+  if (mbedtls_md_hmac(info, (const unsigned char*)secret, strlen(secret),
+                      (const unsigned char*)msg, msgLen, mac) != 0) {
+    return false;
+  }
+
+  unsigned char b64[48];
+  size_t olen = 0;
+  if (mbedtls_base64_encode(b64, sizeof(b64), &olen, mac, sizeof(mac)) != 0 || olen < 32) {
+    return false;
+  }
+  for (int i = 0; i < 32; i++) {
+    char c = (char)b64[i];
+    if (c == '+') c = '-';
+    else if (c == '/') c = '_';
+    out[i] = c;
+  }
+  out[32] = '\0';
+  return true;
+}
+
+// 用公開的測試向量核對演算法（不是正式值）。只印 PASS／FAIL，不印正式密碼。
+bool selfTestMqttPassword() {
+  char out[33];
+  bool ok = deriveMqttPassword("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                               "hoban-10b41d4afea8", out) &&
+            strcmp(out, "qL4I0M0Z59gUUbtg6OXtYXKnfnJ2Rhpa") == 0;
+  Serial.printf("專屬密碼演算法自檢（測試向量）：%s\n", ok ? "PASS" : "FAIL");
+  return ok;
+}
+
+// setup() 呼叫一次：算出本機專屬密碼
+void initSelfHostedCredentials() {
+  bool algoOk = selfTestMqttPassword();
+  if (strlen(HOBAN_MQTT_SECRET) == 0) {
+    Serial.println("⚠ 沒有 secrets.h（或 HOBAN_MQTT_SECRET 是空的），自架 broker 停用，只用公共 broker");
+    return;
+  }
+  if (!algoOk) {
+    // 演算法錯了，算出來的密碼必定被拒；照樣算，交給「被拒 → 共用帳號」那條路處理
+    Serial.println("⚠ 演算法自檢失敗，專屬帳號預期會被拒，將退回共用帳號");
+  }
+  if (deriveMqttPassword(HOBAN_MQTT_SECRET, getDeviceId(), ownMqttPassword)) {
+    Serial.printf("自架 broker 專屬帳號: %s（密碼 %.4s****）\n", getDeviceId(), ownMqttPassword);
+  } else {
+    Serial.println("⚠ 專屬密碼計算失敗，自架 broker 只能用共用帳號");
+  }
+  if (strlen(HOBAN_MQTT_SHARED_PASS) == 0) {
+    Serial.println("⚠ 沒有共用帳號密碼（HOBAN_MQTT_SHARED_PASS），專屬帳號被拒時直接改連公共 broker");
+  }
+}
+
+// 自架 broker 現在能不能試。不能試的原因寫進 why，呼叫端印出來；跳過的成本是零。
+bool selfHostedEligible(const char** why) {
+  if (ownMqttPassword[0] == '\0' && strlen(HOBAN_MQTT_SHARED_PASS) == 0) {
+    *why = "沒有秘密值";
+    return false;
+  }
+  if (!isTimeReady()) {
+    *why = "NTP 尚未對時";
+    return false;
+  }
+  if (ESP.getFreeHeap() < TLS_MIN_FREE_HEAP) {
+    *why = "free heap 不足";
+    return false;
+  }
+  *why = "";
+  return true;
+}
+
+// 每次連線前呼叫：舊連線完全斷開、釋放 TLS 記憶體，再依 tls 選 client。
+//
+// 【逾時盤點】（core 3.3.11、PubSubClient 2.8 原始碼逐一確認過）
+//   - setConnectionTimeout(ms) 寫 NetworkClient::_timeout；TLS 時 start_ssl_client()
+//     拿它當 TCP connect 的 select 上限，並存成 ssl_client->socket_timeout（之後讀寫也用）。
+//     明文時 NetworkClient::connect(host, port) 也用 _timeout（預設 3000）。
+//   - setHandshakeTimeout(秒) 寫 sslclient->handshake_timeout（實作 *1000，單位是秒），
+//     不設的話預設 120 秒。
+//   - PubSubClient::setSocketTimeout(秒) 管 connect() 等 CONNACK 與 readByte() 的上限。
+//   TLS 單台最壞 ≈ DNS + 5 + 10 + 8 = 23 秒 + DNS，低於 keepAlive 30 秒。
+// 【它擋不住什麼】DNS：NetworkClientSecure::connect(host, port) 先呼叫
+//   Network.hostByName()，不受上面任何一個逾時管，DNS 伺服器不回應時會多卡一段。
+void prepareMqttClient(bool tls) {
+  mqttClient.disconnect();
+  plainClient.stop();
+  tlsClient.stop();
+
+  if (tls) {
+    tlsClient.setCACert(ISRG_ROOT_X1_PEM);
+    tlsClient.setConnectionTimeout(5000);
+    tlsClient.setHandshakeTimeout(10);
+    mqttClient.setClient(tlsClient);
+    mqttClient.setSocketTimeout(8);
+  } else {
+    mqttClient.setClient(plainClient);
+    mqttClient.setSocketTimeout(15);  // 公共 broker 維持 1.12.x 的預設值（MQTT_SOCKET_TIMEOUT）
+  }
+  mqttClient.setCallback(mqttCallback);
+  mqttClient.setKeepAlive(30);
+  // PubSubClient 預設封包上限只有 256 bytes（MQTT_MAX_PACKET_SIZE），而狀態 JSON
+  // 約 200 bytes 加上 topic 35 bytes 就已逼近上限——publish() 會靜默回傳 false，
+  // 序列埠卻照印「已發布狀態」。2026-08-16 實測：訂閱 45 秒只收到 3 則，而不是
+  // 每 3 秒一則。放大到 512 才夠這份 JSON 用。
+  // 1.10.3 加了 mifi 物件（隨身 WiFi 資訊與電量），最壞整包約 510 bytes，再放大到 768。
+  // 1.13.0 加 cred（約 15 bytes）與 device.free_heap（約 18 bytes），仍在 768 內
+  //（自架 broker 單包上限 8 KB，不是瓶頸）。
+  mqttClient.setBufferSize(768);
+}
+
+// 連上之後共同的收尾：訂閱、記下實際連上的 broker 與帳號種類、發布上線狀態。
+// 【只訂自己的 control】自架 broker 的 ACL 只允許讀 hoban/<自己的 id>/control，
+// 舊版 MAC 反序主題只在公共 broker 上訂（維持 1.12.x 行為，讓舊 App 還能控制）。
+void onMqttConnected(const char* server, bool selfHosted, uint8_t cred) {
+  const char* deviceId = getDeviceId();
+  String controlTopic = String("hoban/") + deviceId + "/control";
+  bool subscribeSuccess = mqttClient.subscribe(controlTopic.c_str());
+  Serial.printf("訂閱控制主題: %s - %s\n", controlTopic.c_str(), subscribeSuccess ? "成功" : "失敗");
+
+  if (!selfHosted) {
+    String legacyControlTopic = String("hoban/") + getLegacyDeviceId() + "/control";
+    bool legacySubscribeSuccess = mqttClient.subscribe(legacyControlTopic.c_str());
+    Serial.printf("訂閱舊版控制主題: %s - %s\n",
+                  legacyControlTopic.c_str(), legacySubscribeSuccess ? "成功" : "失敗");
+  }
+
+  activeMqttServer = server;
+  activeCred = cred;
+  publishStatusWithServer(server);
+}
+
 // 發布伺服器切換事件
 void publishServerChangeEvent(const char* switchType, const char* server) {
   if (!mqttClient.connected()) return;
@@ -2615,238 +2944,173 @@ void publishServerChangeEvent(const char* switchType, const char* server) {
   doc["device_id"] = deviceId;
   doc["status"] = "online";
   doc["event"] = "server_changed";
-  doc["switch_type"] = switchType;  // "auto" 或 "custom"
+  doc["switch_type"] = switchType;  // "default" 或 "custom"
   doc["server"] = server;
+  doc["cred"] = credModeName(activeCred);
   doc["timestamp"] = millis() / 1000;
 
   char buffer[256];
   serializeJson(doc, buffer);
   mqttClient.publish(statusTopic.c_str(), buffer, true);
 
-  Serial.printf("已發布伺服器切換事件: %s (%s)\n", server, switchType);
+  Serial.printf("已發布伺服器切換事件: %s (%s, cred=%s)\n", server, switchType, credModeName(activeCred));
 }
 
-// 快速連接指定索引的預設伺服器
-bool quickConnectToIndex(int index) {
+// 實際送出 CONNECT。LWT 一律設在 hoban/<id>/status：自架 broker 的 ACL 只允許寫這個主題，
+// 設到別的主題時連線照樣成功，但斷線時那則 LWT 會被 broker 靜默丟掉，後台就看不到離線。
+bool mqttConnectWithLwt(const char* server, const char* user, const char* pass) {
+  const char* deviceId = getDeviceId();
+  String statusTopic = String("hoban/") + deviceId + "/status";
+
+  StaticJsonDocument<128> offlineDoc;
+  offlineDoc["device_id"] = deviceId;
+  offlineDoc["status"] = "offline";
+  offlineDoc["server"] = server;
+  offlineDoc["timestamp"] = millis() / 1000;
+  char offlineBuffer[128];
+  serializeJson(offlineDoc, offlineBuffer);
+
+  return mqttClient.connect(deviceId, user, pass,
+                            statusTopic.c_str(), 1, true,
+                            offlineBuffer, true);
+}
+
+void reportConnectTime(unsigned long startTime) {
+  unsigned long connectTime = millis() - startTime;
+  // 連上就採用。**不可以**因為「太慢」把已經建立好的連線丟掉（見
+  // wifi-mqtt-reconnect-antipatterns.md 反模式 1）：舊寫法 `connectTime < 1000` 才接受，
+  // 台灣連海外公共 broker 光 RTT 就 150~300ms，結果每台都連得上、設備卻永遠離線。
+  // TLS 握手本來就比明文慢，更不能設門檻。
+  Serial.printf("成功 (%lu ms) ✓\n", connectTime);
+  if (connectTime >= MQTT_SLOW_CONNECT_WARN_MS) {
+    Serial.printf("  ⚠ 連線耗時偏長 (%lu ms)，仍然採用\n", connectTime);
+  }
+}
+
+// 快速連接指定索引的預設伺服器。
+// 自架那台由 useShared 決定帳號：false → 專屬（hoban-xxxx），true → 共用 device。
+// 失敗後呼叫端看 mqttClient.state()：4／5 代表帳號被拒，其他是網路／TLS 問題。
+bool quickConnectToIndex(int index, bool useShared) {
   if (index < 0 || index >= DEFAULT_SERVER_COUNT) return false;
 
   const MqttServerConfig& cfg = DEFAULT_SERVERS[index];
-  Serial.printf("快速測試預設伺服器 [%d]: %s:%d ... ", index, cfg.server, cfg.port);
+  const char* user = NULL;
+  const char* pass = NULL;
+  uint8_t cred = CRED_PUBLIC;
+  if (cfg.selfHosted) {
+    if (useShared) {
+      user = SHARED_MQTT_USER;
+      pass = HOBAN_MQTT_SHARED_PASS;
+      cred = CRED_SHARED;
+    } else {
+      user = getDeviceId();
+      pass = ownMqttPassword;
+      cred = CRED_OWN;
+    }
+  }
 
+  if (cfg.tls) printHeap("TLS 連線前");
+  Serial.printf("快速測試預設伺服器 [%d]: %s:%d%s%s ... ", index, cfg.server, cfg.port,
+                cfg.tls ? "（TLS）" : "",
+                cfg.selfHosted ? (useShared ? "（共用帳號）" : "（專屬帳號）") : "");
+
+  prepareMqttClient(cfg.tls);
   mqttClient.setServer(cfg.server, cfg.port);
-  mqttClient.setCallback(mqttCallback);
-  mqttClient.setKeepAlive(30);
-  // PubSubClient 預設封包上限只有 256 bytes（MQTT_MAX_PACKET_SIZE），而狀態 JSON
-  // 約 200 bytes 加上 topic 35 bytes 就已逼近上限——publish() 會靜默回傳 false，
-  // 序列埠卻照印「已發布狀態」。2026-08-16 實測：訂閱 45 秒只收到 3 則，而不是
-  // 每 3 秒一則。放大到 512 才夠這份 JSON 用。
-  // 1.10.3 加了 mifi 物件（隨身 WiFi 資訊與電量），最壞整包約 510 bytes，再放大到 768。
-  mqttClient.setBufferSize(768);
 
   unsigned long startTime = millis();
-  const char* deviceId = getDeviceId();
-  String statusTopic = String("hoban/") + deviceId + "/status";
-
-  // 設定離線訊息
-  StaticJsonDocument<128> offlineDoc;
-  offlineDoc["device_id"] = deviceId;
-  offlineDoc["status"] = "offline";
-  offlineDoc["server"] = cfg.server;
-  offlineDoc["timestamp"] = millis() / 1000;
-
-  char offlineBuffer[128];
-  serializeJson(offlineDoc, offlineBuffer);
-
-  // 嘗試連接（1秒超時）
-  if (mqttClient.connect(deviceId,
-                        cfg.username,
-                        cfg.password,
-                        statusTopic.c_str(), 1, true,
-                        offlineBuffer, true)) {
-    unsigned long connectTime = millis() - startTime;
-
-    // 連上就採用。**不可以**因為「太慢」把已經建立好的連線丟掉。
-    //
-    // 舊寫法是 `if (connectTime < 1000) {...} else { disconnect(); return false; }`，
-    // 註釋自稱「1秒超時」，但它根本不是超時——DNS、TCP 握手、等 CONNACK 的成本全部
-    // 已經付完、連線也真的建立起來了，才因為碼錶超過 1 秒而主動把它斷掉。
-    // 台灣連海外公共 broker 光 RTT 就 150~300ms，DNS＋握手＋CONNACK 幾個往返輕易破
-    // 1 秒，於是五台預設伺服器會**全部**被判「太慢」，而 smartConnect() 沒有任何
-    // fallback（沒有「都太慢就挑最快的那台」），結果是：每一台都連得上、設備卻永遠
-    // 離線，序列埠只留下一串「太慢 ✗」。
-    //
-    // 「優先用快的伺服器」這個目的由 currentServerIndex 達成（下次從上次成功的那台
-    // 開始試），不需要靠丟棄連線來達成。
-    Serial.printf("成功 (%lu ms) ✓\n", connectTime);
-    if (connectTime >= MQTT_SLOW_CONNECT_WARN_MS) {
-      Serial.printf("  ⚠ 連線耗時偏長 (%lu ms)，仍然採用\n", connectTime);
-    }
-
-    // 訂閱控制主題
-    String controlTopic = String("hoban/") + deviceId + "/control";
-    bool subscribeSuccess = mqttClient.subscribe(controlTopic.c_str());
-    Serial.printf("訂閱控制主題: %s - %s\n",
-                  controlTopic.c_str(),
-                  subscribeSuccess ? "成功" : "失敗");
-
-    // 同時訂閱舊版（MAC 反序）控制主題，讓尚未更新的 App 仍能控制設備
-    String legacyControlTopic = String("hoban/") + getLegacyDeviceId() + "/control";
-    bool legacySubscribeSuccess = mqttClient.subscribe(legacyControlTopic.c_str());
-    Serial.printf("訂閱舊版控制主題: %s - %s\n",
-                  legacyControlTopic.c_str(),
-                  legacySubscribeSuccess ? "成功" : "失敗");
-
-    // 發布上線狀態（包含伺服器資訊）
-    activeMqttServer = cfg.server;
-    publishStatusWithServer(cfg.server);
+  if (mqttConnectWithLwt(cfg.server, user, pass)) {
+    reportConnectTime(startTime);
     currentServerIndex = index;
-
+    onMqttConnected(cfg.server, cfg.selfHosted, cred);
     return true;
   }
 
-  Serial.println("失敗 ✗");
+  Serial.printf("失敗 ✗（state=%d，%lu ms）\n", mqttClient.state(), millis() - startTime);
+  if (cfg.tls) {
+    char err[100] = "";
+    int code = tlsClient.lastError(err, sizeof(err));
+    if (code != 0) Serial.printf("  TLS 錯誤 %d: %s\n", code, err);
+  }
+  prepareMqttClient(false);  // 失敗也要把 TLS 那份記憶體放掉
   return false;
 }
 
-// 快速連接自訂伺服器（使用全域變數中的設定）
+// 快速連接自訂伺服器（使用全域變數中的設定）。port 8883 自動走 TLS。
+// 【它擋不住什麼】TLS 只內建 ISRG Root X1，自訂伺服器若不是 Let's Encrypt 的憑證會握手失敗，
+// 之後照常往下試預設清單。自訂伺服器一律回報 cred=public（它不是自架 broker）。
 bool quickConnectCustom() {
-  Serial.printf("快速測試自訂伺服器: %s:%d ... ", mqttServer, mqttPort);
+  bool tls = (mqttPort == 8883);
+  if (tls) {
+    const char* why = "";
+    if (!isTimeReady()) why = "NTP 尚未對時";
+    else if (ESP.getFreeHeap() < TLS_MIN_FREE_HEAP) why = "free heap 不足";
+    if (why[0]) {
+      Serial.printf("略過自訂伺服器 %s:%d（TLS，%s）\n", mqttServer, mqttPort, why);
+      return false;
+    }
+    printHeap("TLS 連線前");
+  }
+  Serial.printf("快速測試自訂伺服器: %s:%d%s ... ", mqttServer, mqttPort, tls ? "（TLS）" : "");
 
+  prepareMqttClient(tls);
   mqttClient.setServer(mqttServer, mqttPort);
-  mqttClient.setCallback(mqttCallback);
-  mqttClient.setKeepAlive(30);
-  // PubSubClient 預設封包上限只有 256 bytes（MQTT_MAX_PACKET_SIZE），而狀態 JSON
-  // 約 200 bytes 加上 topic 35 bytes 就已逼近上限——publish() 會靜默回傳 false，
-  // 序列埠卻照印「已發布狀態」。2026-08-16 實測：訂閱 45 秒只收到 3 則，而不是
-  // 每 3 秒一則。放大到 512 才夠這份 JSON 用。
-  // 1.10.3 加了 mifi 物件（隨身 WiFi 資訊與電量），最壞整包約 510 bytes，再放大到 768。
-  mqttClient.setBufferSize(768);
-
-  unsigned long startTime = millis();
-  const char* deviceId = getDeviceId();
-  String statusTopic = String("hoban/") + deviceId + "/status";
-
-  // 設定離線訊息
-  StaticJsonDocument<128> offlineDoc;
-  offlineDoc["device_id"] = deviceId;
-  offlineDoc["status"] = "offline";
-  offlineDoc["server"] = mqttServer;
-  offlineDoc["timestamp"] = millis() / 1000;
-
-  char offlineBuffer[128];
-  serializeJson(offlineDoc, offlineBuffer);
 
   // 使用自訂伺服器的帳密（如果為空字串則傳 NULL）
   const char* username = (strlen(mqttUsername) > 0) ? mqttUsername : NULL;
   const char* password = (strlen(mqttPassword) > 0) ? mqttPassword : NULL;
 
-  // 嘗試連接（1秒超時）
-  if (mqttClient.connect(deviceId,
-                        username,
-                        password,
-                        statusTopic.c_str(), 1, true,
-                        offlineBuffer, true)) {
-    unsigned long connectTime = millis() - startTime;
-
-    // 連上就採用，理由與 quickConnectToIndex() 相同（見該函式的長註釋）：
-    // 舊寫法把「已經連上、成本已付完」的連線因為超過 1 秒而丟掉，在稍慢的網路上
-    // 會讓設備連得上卻永遠離線。
-    Serial.printf("成功 (%lu ms) ✓\n", connectTime);
-    if (connectTime >= MQTT_SLOW_CONNECT_WARN_MS) {
-      Serial.printf("  ⚠ 連線耗時偏長 (%lu ms)，仍然採用\n", connectTime);
-    }
-
-    // 訂閱控制主題
-    String controlTopic = String("hoban/") + deviceId + "/control";
-    bool subscribeSuccess = mqttClient.subscribe(controlTopic.c_str());
-    Serial.printf("訂閱控制主題: %s - %s\n",
-                  controlTopic.c_str(),
-                  subscribeSuccess ? "成功" : "失敗");
-
-    // 同時訂閱舊版（MAC 反序）控制主題，讓尚未更新的 App 仍能控制設備
-    String legacyControlTopic = String("hoban/") + getLegacyDeviceId() + "/control";
-    bool legacySubscribeSuccess = mqttClient.subscribe(legacyControlTopic.c_str());
-    Serial.printf("訂閱舊版控制主題: %s - %s\n",
-                  legacyControlTopic.c_str(),
-                  legacySubscribeSuccess ? "成功" : "失敗");
-
-    // 發布上線狀態（包含伺服器資訊）
-    activeMqttServer = mqttServer;
-    publishStatusWithServer(mqttServer);
-
+  unsigned long startTime = millis();
+  if (mqttConnectWithLwt(mqttServer, username, password)) {
+    reportConnectTime(startTime);
+    onMqttConnected(mqttServer, false, CRED_PUBLIC);
     return true;
   }
 
-  Serial.println("失敗 ✗");
+  Serial.printf("失敗 ✗（state=%d）\n", mqttClient.state());
+  if (tls) prepareMqttClient(false);
   return false;
 }
 
-// 智慧連接：按優先順序嘗試所有伺服器
-void smartConnect() {
-  Serial.println("=== 開始智慧連接 ===");
-
-  // 1. 如果有自訂伺服器，先試自訂
-  if (useCustomServer && strlen(mqttServer) > 0) {
-    Serial.println("優先嘗試自訂伺服器...");
-    if (quickConnectCustom()) {
-      Serial.println("✓ 已連接到自訂伺服器");
-      publishServerChangeEvent("custom", mqttServer);
-      return;
-    }
-    Serial.println("自訂伺服器失敗，嘗試預設伺服器清單");
-  }
-
-  // 2. 從上次成功的伺服器開始，輪流嘗試所有預設伺服器
-  //
-  // 本函式只在 setup() 被呼叫（運行期一律走 smartConnectStep()，一次只試一台）。
-  // 五台全掛時最壞阻塞約 90 秒，期間 loop() 完全不跑，長按重置也就沒人理——
-  // 而「WiFi 通、broker 全掛」正是長按重置作為唯一復原手段的情境之一。
-  // 所以每試完一台就給按鈕一次機會。
-  //
-  // 【它擋不住什麼】quickConnectToIndex() 內部單台最壞約 18 秒
-  //（不受管的 DNS + 3 秒 TCP + 15 秒等 CONNACK 的 busy-wait，且那個迴圈沒有 yield()），
-  // 這道輪詢插不進去。使用者最久仍需按住約 18 秒才會被看見，只是不再是 90 秒。
-  for (int i = 0; i < DEFAULT_SERVER_COUNT; i++) {
-    if (anyResetButtonPressed()) {
-      Serial.println("偵測到按鈕按下（MQTT 連線等待中）...");
-      waitForResetConfirm();  // 確認成功會直接重啟，返回代表已取消
-    }
-
-    int index = (currentServerIndex + i) % DEFAULT_SERVER_COUNT;
-    if (quickConnectToIndex(index)) {
-      Serial.printf("✓ 已連接到預設伺服器 [%d]: %s\n", index, DEFAULT_SERVERS[index].server);
-      publishServerChangeEvent("default", DEFAULT_SERVERS[index].server);
-      return;
-    }
-    delay(500);  // 短暫等待後嘗試下一個
-  }
-
-  Serial.println("✗ 所有伺服器連接失敗");
-  // 下次重試從下一個伺服器開始
-  currentServerIndex = (currentServerIndex + 1) % DEFAULT_SERVER_COUNT;
-}
-
-// ══ 每次只嘗試一台 broker 的重連步進器 ══
+// ══ 每次只嘗試一次連線的重連步進器 ══
 //
-// 舊的 smartConnect() 是一個 for 迴圈，一次呼叫就把自訂伺服器＋五台預設伺服器
-// 全部試完。單台失敗的成本是：不受任何 caller timeout 管的 DNS 解析
-//（NetworkClient::connect() 先做 Network.hostByName() 才把 timeout 傳下去）
-// ＋ 3 秒 TCP connect（WIFI_CLIENT_DEF_CONN_TIMEOUT_MS）
-// ＋ 15 秒等 CONNACK 的 busy-wait（MQTT_SOCKET_TIMEOUT，而且那個 while 迴圈裡
-//   沒有 yield()）。五台加起來單次呼叫最壞 90 秒以上，期間 loop() 完全停擺。
+// 舊的 smartConnect() 是一個 for 迴圈，一次呼叫就把所有伺服器試完。單台失敗的成本是：
+// 不受任何 caller timeout 管的 DNS ＋ TCP connect ＋ 等 CONNACK 的 busy-wait（見
+// prepareMqttClient() 的逾時盤點）。所以一次呼叫只試一次連線，把成本攤平到 loop 的
+// MQTT_RETRY_INTERVAL_MS 節奏上。
 //
-// 改成每次呼叫只試一台，把「試完五台」攤平到 loop 的 MQTT_RETRY_INTERVAL_MS 節奏上。
-// 順帶修掉：舊版 currentServerIndex 只在連線成功時才更新，所以連續重連會一直打同一台
-// 剛剛才失敗的伺服器，白燒 18 秒以上才輪到下一台。
-static int mqttProbeOffset = 0;       // 這一輪已經試過幾台預設伺服器
-static bool mqttCustomTried = false;  // 這一輪是否已經試過自訂伺服器
+// 一輪的順序（1.13.0）：自訂伺服器（有設定才試）→ 從 mqttRoundStart 起輪預設清單。
+// mqttRoundStart 平常是 0（自架 broker 第一順位），只有 FIND_BEST_SERVER 會把它往後推一輪。
+// 自架那台在同一輪內最多兩次：專屬帳號被拒（4／5）→ 下一步改共用帳號 → 再被拒才換下一家。
+// 網路／TLS 失敗（不是 4／5）不試共用帳號，直接換下一家。
+// 「被拒」只記在本輪（mqttSelfUseShared），resetMqttProbe() 清掉 → 下一輪重試專屬帳號。
+static int mqttProbeOffset = 0;         // 這一輪已經試過幾台預設伺服器
+static bool mqttCustomTried = false;    // 這一輪是否已經試過自訂伺服器
+static bool mqttSelfUseShared = false;  // 這一輪自架 broker 的專屬帳號已被拒，改用共用帳號
+static int mqttRoundStart = 0;          // 這一輪從哪一台開始
+static bool mqttRoundWrapped = false;   // 剛剛整輪都試完（smartConnect() 用來判斷何時停）
 
 void resetMqttProbe() {
   mqttProbeOffset = 0;
   mqttCustomTried = false;
+  mqttSelfUseShared = false;
 }
 
-void smartConnectStep() {
+// FIND_BEST_SERVER 用：斷線，下一輪從 index 的下一台開始
+void startNextMqttRoundAfter(int index) {
+  mqttClient.disconnect();
+  resetMqttProbe();
+  mqttRoundStart = (index + 1) % DEFAULT_SERVER_COUNT;
+  Serial.printf("下一輪從 [%d] %s 開始\n", mqttRoundStart, DEFAULT_SERVERS[mqttRoundStart].server);
+}
+
+// 帳號被拒：PubSubClient 的 MQTT_CONNECT_BAD_CREDENTIALS(4)／MQTT_CONNECT_UNAUTHORIZED(5)
+static bool lastConnectRejected() {
+  int s = mqttClient.state();
+  return s == MQTT_CONNECT_BAD_CREDENTIALS || s == MQTT_CONNECT_UNAUTHORIZED;
+}
+
+// 試一次（一台、一種帳號）。回傳 true 代表連上。
+bool smartConnectStep() {
   // 1. 有自訂伺服器時，這一輪優先試它一次
   if (useCustomServer && strlen(mqttServer) > 0 && !mqttCustomTried) {
     mqttCustomTried = true;
@@ -2855,32 +3119,164 @@ void smartConnectStep() {
       Serial.println("✓ 已連接到自訂伺服器");
       publishServerChangeEvent("custom", mqttServer);
       resetMqttProbe();
+      mqttRoundStart = 0;
+      return true;
     }
-    return;  // 本次呼叫只試這一台，其餘交給下一輪
+    return false;  // 本次呼叫只試這一台，其餘交給下一輪
   }
 
-  // 2. 從上次成功的伺服器開始，每次往後移一台
-  int index = (currentServerIndex + mqttProbeOffset) % DEFAULT_SERVER_COUNT;
-  mqttProbeOffset++;
-  Serial.printf("MQTT 重連：嘗試預設伺服器 [%d] %s ... ", index, DEFAULT_SERVERS[index].server);
-  if (quickConnectToIndex(index)) {
-    publishServerChangeEvent("default", DEFAULT_SERVERS[index].server);
-    resetMqttProbe();
-    return;
+  // 2. 往後找第一台「可以試」的預設伺服器；自架那台不合格（沒秘密值、沒對時、heap 不足）
+  //    時零成本跳過，同一次呼叫直接試下一台
+  while (mqttProbeOffset < DEFAULT_SERVER_COUNT) {
+    int index = (mqttRoundStart + mqttProbeOffset) % DEFAULT_SERVER_COUNT;
+    const MqttServerConfig& cfg = DEFAULT_SERVERS[index];
+
+    if (cfg.selfHosted) {
+      const char* why = "";
+      if (!selfHostedEligible(&why)) {
+        Serial.printf("MQTT 重連：略過 [%d] %s（%s）\n", index, cfg.server, why);
+        mqttProbeOffset++;
+        continue;
+      }
+      // 沒有專屬密碼（算不出來）就直接用共用帳號；共用帳號也沒有就整台跳過
+      bool useShared = mqttSelfUseShared || ownMqttPassword[0] == '\0';
+      if (useShared && strlen(HOBAN_MQTT_SHARED_PASS) == 0) {
+        Serial.printf("MQTT 重連：略過 [%d] %s（專屬帳號被拒且沒有共用帳號）\n", index, cfg.server);
+        mqttProbeOffset++;
+        continue;
+      }
+
+      Serial.printf("MQTT 重連：嘗試預設伺服器 [%d] %s\n", index, cfg.server);
+      if (quickConnectToIndex(index, useShared)) {
+        publishServerChangeEvent("default", cfg.server);
+        resetMqttProbe();
+        mqttRoundStart = 0;
+        return true;
+      }
+      if (!useShared && lastConnectRejected()) {
+        Serial.println("  自架 broker 拒絕專屬帳號（可能尚未登錄或已退役），下一步改用共用帳號");
+        mqttSelfUseShared = true;  // offset 不動，下一次呼叫同一台改用共用帳號
+        return false;
+      }
+      mqttProbeOffset++;
+      return false;
+    }
+
+    mqttProbeOffset++;
+    Serial.printf("MQTT 重連：嘗試預設伺服器 [%d] %s\n", index, cfg.server);
+    if (quickConnectToIndex(index, false)) {
+      publishServerChangeEvent("default", cfg.server);
+      resetMqttProbe();
+      mqttRoundStart = 0;
+      return true;
+    }
+    return false;
   }
 
-  // 3. 本輪五台都試過仍失敗：換一台當起點，重新開始下一輪
-  if (mqttProbeOffset >= DEFAULT_SERVER_COUNT) {
-    currentServerIndex = (currentServerIndex + 1) % DEFAULT_SERVER_COUNT;
-    Serial.printf("本輪所有伺服器皆失敗，下一輪改從 [%d] %s 開始\n",
-                  currentServerIndex, DEFAULT_SERVERS[currentServerIndex].server);
-    resetMqttProbe();
+  // 3. 本輪全部試過仍失敗：重新開始下一輪（從自架那台開始）
+  Serial.println("本輪所有伺服器皆失敗，下一輪重新從第一順位開始");
+  mqttRoundWrapped = true;
+  resetMqttProbe();
+  mqttRoundStart = 0;
+  return false;
+}
+
+// 智慧連接：只在 setup() 呼叫。照 smartConnectStep() 的順序一次試完一整輪。
+//
+// 一輪最多：自訂 1 次 + 自架 2 次（專屬、共用）+ 公共 2 台 = 5 次連線。期間 loop() 不跑，
+// 所以每試完一次就給按鈕一次機會。
+// 【它擋不住什麼】單次連線內部的阻塞（TLS 約 23 秒 + DNS、明文約 18 秒 + DNS）插不進去，
+// 使用者最久仍需按住約那麼久才會被看見。
+void smartConnect() {
+  Serial.println("=== 開始智慧連接 ===");
+  printHeap("開機連線前");
+  resetMqttProbe();
+  mqttRoundStart = 0;
+  mqttRoundWrapped = false;
+
+  const int maxAttempts = 1 + 2 + DEFAULT_SERVER_COUNT + 1;  // 最後 +1 是觸發「整輪結束」的那次呼叫
+  for (int i = 0; i < maxAttempts; i++) {
+    if (anyResetButtonPressed()) {
+      Serial.println("偵測到按鈕按下（MQTT 連線等待中）...");
+      waitForResetConfirm();  // 確認成功會直接重啟，返回代表已取消
+    }
+    if (smartConnectStep()) {
+      printHeap("開機連線後");
+      return;
+    }
+    if (mqttRoundWrapped) break;  // 整輪都試過了
+    delay(500);
   }
+  Serial.println("✗ 所有伺服器連接失敗，交給 loop() 每 10 秒重試");
 }
 
 // 保留原有的 connectToMQTT 函數作為向後兼容（現在內部使用 smartConnect）
 void connectToMQTT() {
   smartConnect();
+}
+
+// ══ 回到自架 broker ══
+// 連在公共 broker（或自架的共用帳號）時，每 SELFHOST_RETURN_PROBE_MS 試一次能不能回到
+// 「自架＋專屬帳號」。NTP 第一次對時完成時也立刻試一次（開機時還沒對時，只能先連公共 broker）。
+//
+// 公共 broker 上：先用 3 秒 TCP 探測 broker.hoban.tw:8883，通了才斷線重跑一輪（自架第一順位）。
+// 自架共用帳號上：直接斷線重跑一輪，讓它重試專屬帳號（新設備登錄後就能換成 own）。
+//   代價是每 10 分鐘一次短暫重連；用 DISCONNECT 正常斷線，broker 不會發 LWT。
+// 自訂伺服器：使用者指定的，不動它。
+// 【它擋不住什麼】TCP 通了不代表 TLS 與帳號都會過，失敗時這一輪照常退回公共 broker，
+// 最多多掉線一輪（約 10～30 秒）；DNS 不受 3 秒逾時管。
+static unsigned long nextSelfHostProbeAt = 0;  // 0 = 還沒排定
+static bool lastTimeReady = false;
+
+void scheduleSelfHostProbe() {
+  nextSelfHostProbeAt = millis() + SELFHOST_RETURN_PROBE_MS;
+  if (nextSelfHostProbeAt == 0) nextSelfHostProbeAt = 1;
+}
+
+void maybeReturnToSelfHosted() {
+  bool timeReady = isTimeReady();
+  bool justSynced = timeReady && !lastTimeReady;
+  lastTimeReady = timeReady;
+  if (justSynced) Serial.println("NTP：對時完成");
+
+  // 已經是最佳狀態，或連的是自訂伺服器：不需要動
+  if (activeCred == CRED_OWN) return;
+  if (useCustomServer && activeMqttServer == mqttServer) return;
+
+  unsigned long now = millis();
+  if (nextSelfHostProbeAt == 0) {  // 剛連上，還沒排定
+    scheduleSelfHostProbe();
+    if (!justSynced) return;
+  }
+  bool due = justSynced || ((long)(now - nextSelfHostProbeAt) >= 0);
+  if (!due) return;
+  scheduleSelfHostProbe();
+
+  const char* why = "";
+  if (!selfHostedEligible(&why)) return;
+  if (activeCred == CRED_SHARED && ownMqttPassword[0] == '\0') return;  // 沒專屬密碼，換了也一樣
+
+  const MqttServerConfig& self = DEFAULT_SERVERS[0];
+  if (activeCred == CRED_PUBLIC) {
+    WiFiClient probe;
+    unsigned long t0 = millis();
+    bool reachable = probe.connect(self.server, self.port, 3000);
+    probe.stop();
+    Serial.printf("回到自架探測：%s:%d %s（%lu ms）\n", self.server, self.port,
+                  reachable ? "可連" : "不通", millis() - t0);
+    if (!reachable) return;
+  } else {
+    Serial.println("目前用自架共用帳號，斷線重試專屬帳號");
+  }
+
+  mqttClient.disconnect();
+  resetMqttProbe();
+  mqttRoundStart = 0;
+}
+
+// 連線斷掉時呼叫：下次連上要重新排定回到自架的探測
+void onMqttLost() {
+  nextSelfHostProbeAt = 0;
 }
 
 // MD5 必須是 32 個十六進位字元，格式不合一律當成沒有

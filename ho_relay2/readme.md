@@ -1,7 +1,6 @@
 ### hoRelay2
 - **開發板**: ESP32-C3 Dev Module
 - **特色**: 無聲繼電器
-- **韌體版本**: 1.8.4
 - **GPIO 定義**:
   - BOOT 按鈕: GPIO 9
   - RESET 按鈕: GPIO 1（1.8.0 起**同時是電池電量的 ADC 輸入**，見下方 1.8.0 版本記錄與
@@ -201,13 +200,49 @@ RESET 按鈕 GPIO 1 內部短路）。副作用：「按住按鈕再上電」會
 ```
 
 狀態一律只發布到新的正序主題。待所有 App 完成遷移後，可移除 `getLegacyDeviceId()`
-與兩處 `legacyControlTopic` 訂閱。
+與 `onMqttConnected()` 裡的 `legacyControlTopic` 訂閱。
+1.13.0 起連自架 broker（broker.hoban.tw）時**不訂**舊版主題：broker 的 ACL 只允許讀自己的
+`hoban/<id>/control`，舊版主題只在公共 broker 上訂。
+
+---
+
+## MQTT broker 與帳號（1.13.0 起）
+
+| 順位 | broker | 連線 | 帳號 |
+|---|---|---|---|
+| 0 | 自訂伺服器（App 經 BLE 設定才有） | port 8883 走 TLS，其他明文 | EEPROM 的 `mqttUsername`／`mqttPassword` |
+| 1 | `broker.hoban.tw:8883` | TLS（只信任 ISRG Root X1） | 專屬帳號 → 被拒改共用帳號 `device` |
+| 2 | `mqttgo.io:1883` | 明文 | 無 |
+| 3 | `broker.emqx.io:1883` | 明文 | 無 |
+
+- **專屬帳號**＝`getDeviceId()`（`hoban-<12 位小寫 hex>`）；
+  **專屬密碼**＝`base64url(HMAC-SHA256(秘密值, "holucam-mqtt-v1:" + 帳號))` 取前 32 字元，韌體自己算。
+  開機時序列埠印「專屬密碼演算法自檢（測試向量）：PASS」（用公開的測試向量核對，不印正式密碼）
+- **秘密值**放在 `ho_relay2/secrets.h`（`.gitignore` 已排除，格式見 `secrets.h.example`）：
+  `HOBAN_MQTT_SECRET`（HMAC 秘密值）、`HOBAN_MQTT_SHARED_PASS`（共用帳號 `device` 的密碼）。
+  沒有這個檔案也編得過，只是自架 broker 整台跳過
+- **含秘密值的 .bin 不可放公開網址**：`publish.py` 偵測到 `secrets.h` 有值會在改版號之前中止
+  （GitHub Release 與 Firebase 都是公開網址）。私有下載點接好之前，用 `flash.ps1` 在本機編譯燒錄
+- 自架 broker 要「秘密值存在、NTP 已對時、free heap ≥ 60 KB」才會試，不合格零成本跳過
+- 專屬帳號被拒（CONNACK 4／5，尚未登錄或已退役）→ 下一步改共用帳號 → 也被拒就換公共 broker；
+  「被拒」只記在這一輪，下一輪重試專屬帳號
+- 連在公共 broker 時每 10 分鐘對 `broker.hoban.tw:8883` 做 3 秒 TCP 探測，通了就斷線重跑一輪
+  （自架第一順位）；連在自架共用帳號時每 10 分鐘斷線重試專屬帳號。NTP 第一次對時完成時立刻試一次
+- 開機時先等 NTP 最多 3 秒，對到時間就直接連自架；等不到就先連公共 broker
+- status、`server_changed` 新增 `cred`：`own`（自架＋專屬）、`shared`（自架＋共用）、`public`（公共或自訂伺服器）；
+  `device.free_heap` 也開放回報，觀察 TLS 有沒有漏記憶體
+- LWT 一律設在 `hoban/<id>/status`（ACL 只允許寫這個主題，設到別處斷線時 LWT 會被丟掉）
+
+逾時盤點（core 3.3.11、PubSubClient 2.8 原始碼確認，見 `prepareMqttClient()` 註釋）：
+TCP 5 秒（`setConnectionTimeout`，毫秒）＋ TLS 握手 10 秒（`setHandshakeTimeout`，**秒**）＋
+等 CONNACK 8 秒（`setSocketTimeout`，秒）≈ 23 秒，低於 keepAlive 30 秒。
+**它擋不住什麼**：DNS 解析不受這些逾時管（`hostByName()` 在逾時設定之前執行）。
 
 ---
 
 ## EEPROM 佈局
 
-`EEPROM.begin(160)`，欄位常數定義在 `ho_relay2.ino` 的 `EE_*`：
+`EEPROM.begin(320)`（1.12.x 以前是 160），欄位常數定義在 `ho_relay2.ino` 的 `EE_*`：
 
 | 位址 | 長度 | 欄位 |
 |------|------|------|
@@ -216,17 +251,43 @@ RESET 按鈕 GPIO 1 內部短路）。副作用：「按住按鈕再上電」會
 | 64～95 | 32 | `mqttServer` |
 | 96 | 1 | `useCustomServer` |
 | 97 | 1 | 保留（未使用） |
-| 98～113 | 16 | `mqttUsername` |
+| 98～113 | 16 | 舊 `mqttUsername`（1.13.0 起只供降版，同步寫前 15 字元） |
 | 126～127 | 2 | `mqttPort`（低位元組在前） |
-| 130～145 | 16 | `mqttPassword` |
+| 130～145 | 16 | 舊 `mqttPassword`（同上） |
+| 160 | 1 | 佈局版號，`0x13` 代表下面兩個 64 bytes 欄位有效 |
+| 161～224 | 64 | `mqttUsername`（1.13.0 起） |
+| 225～288 | 64 | `mqttPassword`（1.13.0 起） |
 
 **新增欄位務必先看這張表。** 1.7.3 之前 `mqttPassword` 排在 114～129，
 與 `mqttPort`(126/127) 重疊、且尾端 2 bytes 超出 `begin(128)` 的範圍，
 密碼只有前 12 字元是可靠的。
 
+1.13.0 從 1.12.x OTA 上來時：`EEPROM.begin(320)` 放大 NVS blob 會保留原有 160 bytes
+（core 3.3.11 `EEPROM.cpp`，新增的部分填 `0xFF`），`loadWiFiConfig()` 看到佈局版號不是 `0x13`
+就把舊 16 bytes 帳密搬進新欄位、寫入版號（序列埠印「EEPROM 佈局升級」，只會出現一次）。
+0～145 的欄位位置完全沒動，WiFi 與自訂伺服器設定不會遺失。
+
 ---
 
 ## 版本記錄
+
+### 1.13.0
+
+- **自架 MQTT broker `broker.hoban.tw:8883`（TLS）加回第一順位**，每台用自己算的專屬帳密登入；
+  連不上或帳號被拒時自動退回公共 broker，功能照常。詳見上方「MQTT broker 與帳號」
+- 預設清單移除 `mqtt.eclipseprojects.io`（長期不回應）與 `broker.hivemq.com`（握手約 9 秒、常逾時），
+  剩 `broker.hoban.tw`、`mqttgo.io`、`broker.emqx.io`
+- PubSubClient 依 broker 切換 `WiFiClient`／`WiFiClientSecure`（`prepareMqttClient()`），
+  切換前兩個 client 都 `stop()`，連線失敗也會放掉 TLS 記憶體
+- 新增 NTP 對時（`time.stdtime.gov.tw`、`pool.ntp.org`、`time.google.com`）；對時前不試 TLS
+- App 自訂伺服器的帳密由 16 放大到 64 bytes（EEPROM 改 320 bytes，舊版設定自動搬移，見「EEPROM 佈局」）；
+  自訂伺服器 port 8883 自動走 TLS（只信任 ISRG Root X1，非 Let's Encrypt 憑證會握手失敗後往下試）
+- status 新增 `server`（`publishStatus()` 原本沒有）、`cred`、`device.free_heap`；`server_changed` 新增 `cred`
+- 開機、每次重連前、TLS 連線前印 free heap
+- `publish.py`：`secrets.h` 有值時中止發版（秘密值會被編進 .bin，不可放公開網址）
+- **實測狀態**：沒有／有測試用 `secrets.h` 兩種都編譯通過（app0 用量約 74.8%）；
+  電腦端確認 broker.hoban.tw 的憑證鏈只靠 ISRG Root X1 就能驗過、錯誤帳號回 CONNACK 5、
+  演算法與測試向量相符。**尚未燒進控制器實測**，正式秘密值交付後要照驗收清單補驗
 
 ### 1.12.4
 

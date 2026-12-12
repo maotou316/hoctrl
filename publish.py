@@ -171,6 +171,34 @@ def validate_device_model(relay, parsed_model, configs=None):
 
 # ── 版本管理 ────────────────────────────────────────────────────────
 
+def check_no_public_secret(project_dir):
+    """含 secrets.h 真值的韌體不可上傳到公開網址，回傳錯誤訊息（沒問題回 None）。
+
+    hoRelay2 1.13.0 起，secrets.h 的 HOBAN_MQTT_SECRET（自架 broker 專屬密碼的 HMAC 秘密值）
+    與 HOBAN_MQTT_SHARED_PASS 會被編進 .bin，strings 就挖得出來。而本腳本的上傳目的地
+    （公開 repo 的 GitHub Releases、make_public 的 Firebase Storage）都是公開網址，
+    update: 指令裡的網址還會經過公共 broker 明文傳送。私有下載點接好之前一律不發。
+
+    它擋不住什麼：只看 secrets.h 這個檔名與這兩個巨集；把秘密值寫死在 .ino 或改用別的
+    檔名都擋不住。另外沒有 secrets.h 時照常發佈，那份韌體只會用公共 broker。
+    """
+    path = os.path.join(project_dir, 'secrets.h')
+    if not os.path.isfile(path):
+        return None
+    with open(path, encoding='utf-8', errors='replace') as f:
+        text = f.read()
+    for name in ('HOBAN_MQTT_SECRET', 'HOBAN_MQTT_SHARED_PASS'):
+        if name not in text:
+            continue
+        # fail-closed：看得懂而且確定是空字串才放行，看不懂的寫法一律當成有值
+        m = re.search(r'^\s*#\s*define\s+' + name + r'\s+"([^"]*)"\s*$', text, re.MULTILINE)
+        if not m or m.group(1).strip():
+            return (f"{path} 的 {name} 有值，編出來的 .bin 含秘密值，不可上傳到公開的 "
+                    "GitHub Release／Firebase。私有下載點接好之前，改用 flash.ps1 在本機編譯燒錄；"
+                    "要發佈不含自架 broker 的版本，先把 secrets.h 移開")
+    return None
+
+
 def increment_version(version):
     try:
         parts = version.split('.')
@@ -1303,6 +1331,13 @@ def main():
         print_color(f"\n❌ 型號不符，中止發版：{model_error}", Colors.RED)
         print_color("   沒有改版號、沒有編譯、沒有上傳、沒有寫 Firestore、也沒有登記 HoLuCam 後台；"
                     "請先修正 .ino 的 deviceModel 再發版", Colors.RED)
+        sys.exit(1)
+
+    # 含自架 broker 秘密值的韌體不可公開發佈（也要在遞增版號之前擋下）
+    secret_error = check_no_public_secret(project_dir)
+    if secret_error:
+        print_color(f"\n❌ 中止發版：{secret_error}", Colors.RED)
+        print_color("   沒有改版號、沒有編譯、沒有上傳、沒有寫 Firestore、也沒有登記 HoLuCam 後台", Colors.RED)
         sys.exit(1)
 
     # 自動將版本號加 1
