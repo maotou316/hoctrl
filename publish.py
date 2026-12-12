@@ -192,7 +192,8 @@ def check_no_public_secret(project_dir):
     if not os.path.isfile(path):
         return None
     with open(path, encoding='utf-8', errors='replace') as f:
-        text = f.read()
+        raw = f.read()
+        text = raw
     # 去掉註解再判斷：secrets.h.example 的說明文字本身就含巨集名稱，照抄出來的檔案不該因此誤判。
     # 只去 // 與 /* */；字串裡剛好有 // 會被截掉 → 對不上空字串的樣式 → 照樣當成有值（fail-closed）
     text = re.sub(r'/\*.*?\*/', '', text, flags=re.DOTALL)
@@ -205,7 +206,10 @@ def check_no_public_secret(project_dir):
         if text.count(name) != 1:
             return (f"{path} 的 {name} 出現不只一次，無法確定是否為空，視為有值")
         m = re.search(r'^\s*#\s*define\s+' + name + r'\s+"([^"]*)"\s*$', text, re.MULTILINE)
-        if not m or m.group(1).strip():
+        # 去註解沒避開字串內容（值長得像 "/*x*/" 會被去成空字串），所以原始文字裡也要找得到
+        # 同一行「確定是空字串」的寫法才放行
+        raw_empty = re.search(r'^\s*#\s*define\s+' + name + r'\s+""\s*(//[^\n]*)?$', raw, re.MULTILINE)
+        if not m or m.group(1).strip() or not raw_empty:
             return (f"{path} 的 {name} 有值，編出來的 .bin 含秘密值，"
                     "不可上傳到公開的 GitHub Release／Firebase")
     return None

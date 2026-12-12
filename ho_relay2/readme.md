@@ -242,7 +242,7 @@ RESET 按鈕 GPIO 1 內部短路）。副作用：「按住按鈕再上電」會
   broker.hoban.tw）排除，不當成自訂伺服器，否則用 App 配對的設備永遠輪不到自架 broker。EEPROM 照存不動
 - 從公共 broker 換回自架前，先在公共 broker 補發一則 retained offline（正常 DISCONNECT 不會觸發 LWT，
   否則只連公共 broker 的舊版 App 會一直看到「在線」）
-- OTA 下載前若 MQTT 連在 TLS 而 free heap 低於 60 KB，先放掉 MQTT 那份 TLS 再下載
+- OTA 下載前若 MQTT 連在 TLS，一律先放掉 MQTT 那份 TLS 再下載（成功會重啟；update_success／update_failed 因此發不出去）
 
 逾時盤點（core 3.3.11、PubSubClient 2.8 原始碼確認，見 `prepareMqttClient()` 註釋）：
 TCP 5 秒（`setConnectionTimeout`，毫秒）＋ TLS 握手 10 秒（`setHandshakeTimeout`，**秒**）＋
@@ -298,7 +298,7 @@ TCP 5 秒（`setConnectionTimeout`，毫秒）＋ TLS 握手 10 秒（`setHandsh
 - status 新增 `server`（`publishStatus()` 原本沒有）、`cred`、`device.free_heap`；`server_changed` 新增 `cred`
 - 隨身 WiFi 代發：cred=own 時改發 `hoban/<自己的 id>/mifi`（配合後端 PR #405 與 broker ACL），其他照舊
 - App 存成「自訂伺服器」的公共主機（App 預設帶 mqttgo.io）不再當自訂伺服器，否則自架 broker 永遠輪不到
-- 換回自架前在公共 broker 補發 retained offline；OTA 下載前 heap 不足時先放掉 MQTT 的 TLS
+- 換回自架前在公共 broker 補發 retained offline；OTA 下載前先放掉 MQTT 的 TLS
 - 開機、每次重連前、TLS 連線前印 free heap
 - `publish.py`：`secrets.h` 有值時只上傳 HoLuCam 後台、不退回公開網址；新增 `--keep-version`（不自動加 1，發 1.13.0 用）
 - **實測狀態**：沒有／有測試用 `secrets.h` 兩種都編譯通過（app0 用量約 74.8%）；

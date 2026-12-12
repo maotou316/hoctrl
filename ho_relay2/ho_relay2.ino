@@ -3145,6 +3145,8 @@ static bool lastConnectRejected() {
 // 所以 server 是預設清單或舊版清單裡的公共主機時，不當成自訂伺服器（EEPROM 照存不動，
 // 降版回 1.12.x 行為不變）。
 // 【它擋不住什麼】只比主機名稱（不分大小寫），使用者用 IP 或別名指到同一台公共 broker 時仍算自訂。
+// 反過來的代價：App 選 broker.hivemq.com／mqtt.eclipseprojects.io（已不在預設清單）時設備不會連過去；
+// 自訂成 mqttgo.io:8883 或帶帳密時，那組 port 與帳密會被忽略，改用預設清單的 1883 匿名連線。
 static const char* const KNOWN_PUBLIC_HOSTS[] = {
   "mqttgo.io", "broker.emqx.io", "mqtt.eclipseprojects.io", "broker.hivemq.com", "broker.hoban.tw",
 };
@@ -3318,6 +3320,8 @@ void maybeReturnToSelfHosted() {
     if (!reachable) return;
     // 正常 DISCONNECT 不會觸發 LWT，公共 broker 上的 retained "online" 會永遠留著，
     // 只連公共 broker 的舊版 App 會以為設備在那裡、下指令卻沒人收。先補一則 retained offline。
+    // 【它擋不住什麼】只補正要離開的這一台；以前用過的其他公共 broker（FIND_BEST_SERVER 換台等）
+    // 上留下的 retained online 不會被清。timestamp 是開機秒數，不能跨 broker 比新舊。
     publishOfflineRetained();
   } else {
     Serial.println("目前用自架共用帳號，斷線重試專屬帳號");
@@ -3403,15 +3407,15 @@ void startFirmwareUpdate(const char* downloadUrl, const char* expectedMd5) {
     Serial.println("已發送更新開始狀態到 MQTT");
   }
 
-  // 下載還要再開一份 TLS（約 40 KB）。MQTT 正連在 TLS（自架 broker）而 heap 不夠時，
-  // 先把 MQTT 那份放掉，否則三次重試都會握手失敗 → 連自架的設備全部無法 OTA。
+  // 下載還要再開一份 TLS（約 40 KB），再加 HTTPClient 與 Update 的緩衝。MQTT 正連在 TLS（自架 broker）時
+  // 一律先把那份放掉，不賭 heap 夠不夠兩份同時存在（不夠的話三次重試都會握手失敗，連自架的設備全部無法 OTA）。
   // 代價：之後的 update_success／update_failed 發不出去（下載期間本來就不跑 mqttClient.loop()，
-  // 久了也會被 broker 踢），失敗時 loop() 會照常重連。
-  printHeap("OTA 下載前");
-  if (tlsClient.connected() && ESP.getFreeHeap() < TLS_MIN_FREE_HEAP) {
-    Serial.println("heap 不足以同時維持兩份 TLS，先斷開 MQTT（TLS）再下載");
+  // 久了也會被 broker 踢）。成功會重啟，失敗時 loop() 照常重連。
+  if (tlsClient.connected()) {
+    Serial.println("MQTT 連在 TLS，先斷開再下載（避免同時兩份 TLS）");
     prepareMqttClient(false);
   }
+  printHeap("OTA 下載前");
   
   // 使用 HTTPClient
   WiFiClientSecure client;
