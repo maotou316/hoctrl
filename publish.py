@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """
 hoRelay 韌體發布自動化腳本（支援 hoRelay1～3）
-此腳本會編譯韌體、上傳到 GitHub Releases / Firebase Storage，並登記發佈資料：
+此腳本會編譯韌體、上傳韌體檔，並登記發佈資料。
+韌體檔優先上傳到 HoLuCam 後台自己（/cfw/<型號>/<型號>_v<版本>.bin，需 HOLUCAM_FIRMWARE_PUBLISH_TOKEN）；
+沒設 token 或上傳失敗才退回 GitHub Releases / Firebase Storage。發佈資料登記到：
   - Firestore hoctrl：hoCtrl（齁控）App 讀這裡
   - HoLuCam 後台（MySQL FirmwareRelease）：HoLuCam App 與網頁後台現在以這裡為準
   - Firestore holucam-be6c6：只為還沒升級的舊版 HoLuCam App 保留
 
 環境變數（HoLuCam 後台登記用）:
-  HOLUCAM_FIRMWARE_PUBLISH_TOKEN  後台發版 token；沒設就略過後台登記（黃色警告，不中止發版）
+  HOLUCAM_FIRMWARE_PUBLISH_TOKEN  後台發版 token；有設就把韌體檔上傳到後台並登記，
+                                  沒設就改傳 GitHub Releases、略過後台登記（黃色警告，不中止發版）
                                   也可寫在同目錄的 publish_secrets.json（已 gitignore，
                                   格式見 publish_secrets.example.json）；環境變數優先
   HOLUCAM_API_BASE                後台網址，預設 https://holucam.neuter.online
@@ -171,6 +174,47 @@ def validate_device_model(relay, parsed_model, configs=None):
 
 # ── 版本管理 ────────────────────────────────────────────────────────
 
+def check_no_public_secret(project_dir):
+    """secrets.h 有真值時回傳說明（沒有回 None）；有值的韌體只准上傳到 HoLuCam 後台。
+
+    hoRelay2 1.13.0 起，secrets.h 的 HOBAN_MQTT_SECRET（自架 broker 專屬密碼的 HMAC 秘密值）
+    與 HOBAN_MQTT_SHARED_PASS 會被編進 .bin，strings 就挖得出來。而本腳本的上傳目的地
+    （公開 repo 的 GitHub Releases、make_public 的 Firebase Storage）都是公開網址，
+    update: 指令裡的網址還會經過公共 broker 明文傳送。所以有值時 main() 只准走 HoLuCam 後台
+    （/cfw/，2026-12-12 決定），失敗就中止、不退回 GitHub／Firebase。
+    注意 /cfw/ 本身也不設 token（後台 controller-firmware-hosting.md），網址格式可預測，
+    「擋公開網址」擋的是 GitHub Release 這種會被搜尋、列出的地方，不是讓 .bin 變成拿不到。
+
+    它擋不住什麼：只看 secrets.h 這個檔名與這兩個巨集；把秘密值寫死在 .ino 或改用別的
+    檔名都擋不住。另外沒有 secrets.h 時照常發佈，那份韌體只會用公共 broker。
+    """
+    path = os.path.join(project_dir, 'secrets.h')
+    if not os.path.isfile(path):
+        return None
+    with open(path, encoding='utf-8', errors='replace') as f:
+        raw = f.read()
+        text = raw
+    # 去掉註解再判斷：secrets.h.example 的說明文字本身就含巨集名稱，照抄出來的檔案不該因此誤判。
+    # 只去 // 與 /* */；字串裡剛好有 // 會被截掉 → 對不上空字串的樣式 → 照樣當成有值（fail-closed）
+    text = re.sub(r'/\*.*?\*/', '', text, flags=re.DOTALL)
+    text = re.sub(r'//[^\n]*', '', text)
+    for name in ('HOBAN_MQTT_SECRET', 'HOBAN_MQTT_SHARED_PASS'):
+        if name not in text:
+            continue
+        # fail-closed：看得懂而且確定是空字串才放行，看不懂的寫法一律當成有值。
+        # 名稱出現超過一次（#undef 後重新定義、#ifdef 分支…）也當成有值：只看第一個 #define 會被繞過
+        if text.count(name) != 1:
+            return (f"{path} 的 {name} 出現不只一次，無法確定是否為空，視為有值")
+        m = re.search(r'^\s*#\s*define\s+' + name + r'\s+"([^"]*)"\s*$', text, re.MULTILINE)
+        # 去註解沒避開字串內容（值長得像 "/*x*/" 會被去成空字串），所以原始文字裡也要找得到
+        # 同一行「確定是空字串」的寫法才放行
+        raw_empty = re.search(r'^\s*#\s*define\s+' + name + r'\s+""\s*(//[^\n]*)?$', raw, re.MULTILINE)
+        if not m or m.group(1).strip() or not raw_empty:
+            return (f"{path} 的 {name} 有值，編出來的 .bin 含秘密值，"
+                    "不可上傳到公開的 GitHub Release／Firebase")
+    return None
+
+
 def increment_version(version):
     try:
         parts = version.split('.')
@@ -318,7 +362,7 @@ def release_bin_path(project_dir, model, version):
     return os.path.join(project_dir, 'build', f"{model}_v{version}.bin")
 
 
-def upload_to_firebase(bin_path, project_dir, model, version, changelog="更新"):
+def upload_to_firebase(bin_path, project_dir, model, version, changelog="更新", holucam_only=False):
     print_header("上傳韌體")
 
     file_name = f"{model}_v{version}.bin"
@@ -340,7 +384,16 @@ def upload_to_firebase(bin_path, project_dir, model, version, changelog="更新"
         print_color(f"❌ 無法準備上傳檔 {renamed_file}：{e}", Colors.RED)
         return None
 
-    # 方法1: 使用 GitHub Releases (優先)
+    # 方法0: 上傳到 HoLuCam 後台自己（優先；需 HOLUCAM_FIRMWARE_PUBLISH_TOKEN）
+    holucam_url = upload_to_holucam(bin_path, model, version)
+    if holucam_url:
+        return holucam_url
+    if holucam_only:
+        # 含自架 broker 秘密值的韌體：GitHub Releases 是公開 repo、Firebase 會 make_public，都不准
+        print_color("❌ HoLuCam 上傳失敗，而這份韌體含秘密值，不退回 GitHub Releases／Firebase", Colors.RED)
+        return None
+
+    # 方法1: 使用 GitHub Releases（沒設 token 或後台上傳失敗時的退路）
     if check_command('gh'):
         try:
             print_color("使用 GitHub Releases 上傳...", Colors.YELLOW)
@@ -1128,6 +1181,65 @@ def _holucam_error_detail(status, body):
     return f'HTTP {status}', str(body)[:500]
 
 
+def upload_to_holucam(bin_path, model, version):
+    """把韌體檔上傳到 HoLuCam 後台（PUT /api/firmware-publish/files/{model}/{version}）。
+
+    成功回傳設備下載網址（{HOLUCAM_API_BASE}/cfw/...），沒設 token 或失敗回 None（呼叫端改走 GitHub）。
+    後台回傳的 md5 必須與本機檔案一致，不一致視同失敗——設備是靠 md5 確認映像檔沒壞。
+    """
+    token = _holucam_publish_token()
+    if not token:
+        print_color("未設定 HOLUCAM_FIRMWARE_PUBLISH_TOKEN，韌體檔改傳 GitHub Releases", Colors.YELLOW)
+        return None
+    problem = validate_holucam_token(token) or validate_holucam_api_base(_holucam_api_base())
+    if problem:
+        print_color(f"⚠ 無法上傳到 HoLuCam：{problem}", Colors.YELLOW)
+        return None
+
+    url = (f"{_holucam_api_base()}/api/firmware-publish/files/"
+           f"{urllib.parse.quote(model, safe='')}/{urllib.parse.quote(version, safe='')}")
+    print_color("上傳到 HoLuCam 後台...", Colors.YELLOW)
+    print_color(f"PUT {url}", Colors.GRAY)
+    try:
+        with open(bin_path, 'rb') as f:
+            data = f.read()
+        req = urllib.request.Request(
+            url,
+            data=data,
+            headers={'Authorization': f'Bearer {token}', 'Content-Type': 'application/octet-stream'},
+            method='PUT',
+        )
+        with urllib.request.urlopen(req, timeout=180) as res:
+            parsed = json.loads(res.read().decode('utf-8', errors='replace') or '{}')
+    except urllib.error.HTTPError as e:
+        try:
+            parsed = json.loads(e.read().decode('utf-8', errors='replace'))
+        except Exception:
+            parsed = {}
+        code, message = _holucam_error_detail(e.code, parsed)
+        print_color(f"⚠ HoLuCam 上傳失敗：HTTP {e.code} {code}：{message}", Colors.YELLOW)
+        if e.code == 409:
+            # 後台這個版號已經有不同內容的檔（版號不可變）。改傳 GitHub 會讓同一個版號在兩處內容不同，直接中止。
+            print_color("❌ 同一個版號不能換內容，請確認版號後重新發版", Colors.RED)
+            sys.exit(1)
+        return None
+    except Exception as e:
+        # 只印例外類別名稱，避免帶出 Authorization header（見 register_holucam_backend）
+        print_color(f"⚠ HoLuCam 上傳失敗：{type(e).__name__}", Colors.YELLOW)
+        return None
+
+    result = parsed.get('data') if isinstance(parsed, dict) else None
+    download_url = result.get('downloadUrl') if isinstance(result, dict) else None
+    remote_md5 = (result.get('md5') or '').lower() if isinstance(result, dict) else ''
+    local_md5 = compute_md5(bin_path)
+    if not download_url or remote_md5 != local_md5:
+        print_color(f"⚠ HoLuCam 上傳回應不正確（md5 本機 {local_md5}／後台 {remote_md5 or '無'}）", Colors.YELLOW)
+        return None
+    print_color("✓ 已上傳到 HoLuCam", Colors.GREEN)
+    print_color(f"下載 URL: {download_url}", Colors.WHITE)
+    return download_url
+
+
 def register_holucam_backend(model, version, download_url, changelog, min_version, md5):
     """把一個型號的發佈資料登記到 HoLuCam 後台。
 
@@ -1265,6 +1377,8 @@ def main():
     parser.add_argument('-c', '--changelog', help='更新說明')
     parser.add_argument('-m', '--min-version', default='1.3.5', help='最低版本要求')
     parser.add_argument('-y', '--yes', action='store_true', help='跳過確認直接發布')
+    parser.add_argument('--keep-version', action='store_true',
+                        help='不自動加 1，直接用 .ino 裡的版本號發佈（例：要發 1.13.0 這種跳 MINOR 的版本）')
     args = parser.parse_args()
 
     relay = args.relay if args.relay is not None else select_relay()
@@ -1305,12 +1419,30 @@ def main():
                     "請先修正 .ino 的 deviceModel 再發版", Colors.RED)
         sys.exit(1)
 
-    # 自動將版本號加 1
+    # 含自架 broker 秘密值的韌體只准上傳到 HoLuCam 後台（/cfw/），不准退回 GitHub Releases／
+    # Firebase。沒有 HoLuCam token 就一定會退回去，所以在遞增版號之前先擋下。
+    secret_error = check_no_public_secret(project_dir)
+    holucam_only = secret_error is not None
+    if holucam_only:
+        print_color(f"⚠ {secret_error}", Colors.YELLOW)
+        if not _holucam_publish_token():
+            print_color("\n❌ 中止發版：含秘密值的韌體只能上傳到 HoLuCam 後台，"
+                        "但沒有設定 HOLUCAM_FIRMWARE_PUBLISH_TOKEN", Colors.RED)
+            print_color("   沒有改版號、沒有編譯、沒有上傳、沒有寫 Firestore、也沒有登記 HoLuCam 後台", Colors.RED)
+            sys.exit(1)
+        print_color("→ 本次只上傳到 HoLuCam 後台，失敗就中止，不退回 GitHub／Firebase", Colors.YELLOW)
+    elif os.path.exists(os.path.join(project_dir, 'secrets.h.example')):
+        # 這個型號支援自架 broker，但 secrets.h 沒有秘密值：編出來的設備永遠只連公共 broker
+        print_color("⚠ 沒有 secrets.h（或沒有秘密值）：這一版不會連自架 broker.hoban.tw，設備只連公共 broker。"
+                    "要連自架 broker，先把管理員給的 secrets.h 放進專案目錄再發版", Colors.YELLOW)
+
+    # 自動將版本號加 1（--keep-version 時沿用 .ino 的版本號；HoLuCam 後台版號不可變，重複會回 409 中止）
     print_header("遞增版本號")
     old_version = version
-    version = increment_version(version)
+    if not args.keep_version:
+        version = increment_version(version)
     print_color(f"舊版本: {old_version}", Colors.GRAY)
-    print_color(f"新版本: {version}", Colors.GREEN)
+    print_color(f"新版本: {version}" + ("（--keep-version，不加 1）" if args.keep_version else ""), Colors.GREEN)
 
     if not update_firmware_version(project_dir, cfg['ino'], version):
         print_color("\n❌ 無法更新版本號", Colors.RED)
@@ -1346,7 +1478,8 @@ def main():
                 print_color(f"\n❌ {vmodel} 編譯失敗，中止發布", Colors.RED)
                 sys.exit(1)
 
-            download_url = upload_to_firebase(bin_path, project_dir, vmodel, version, changelog)
+            download_url = upload_to_firebase(bin_path, project_dir, vmodel, version, changelog,
+                                              holucam_only=holucam_only)
             if not download_url:
                 print_color(f"\n❌ {vmodel} 上傳失敗，中止發布", Colors.RED)
                 sys.exit(1)
@@ -1397,7 +1530,8 @@ def main():
             print_color("\n❌ 編譯失敗，無法繼續", Colors.RED)
             sys.exit(1)
 
-        download_url = upload_to_firebase(bin_path, project_dir, model, version, changelog)
+        download_url = upload_to_firebase(bin_path, project_dir, model, version, changelog,
+                                          holucam_only=holucam_only)
         if not download_url:
             print_color("\n❌ 上傳失敗，無法繼續", Colors.RED)
             sys.exit(1)

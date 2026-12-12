@@ -91,26 +91,27 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 #### 多伺服器策略
 
-系統支援 **4 個預設 MQTT 伺服器** + 自訂伺服器：
+hoRelay2（1.13.0 起）的預設清單 + 自訂伺服器：
 
-1. **mqttgo.io** (台灣 MQTT Go)
-2. **mqtt.eclipseprojects.io** (Eclipse)
-3. **broker.emqx.io** (EMQX 公共)
-4. **broker.hivemq.com** (HiveMQ 公共)
+1. **broker.hoban.tw:8883**（自架，TLS，每台專屬帳密；被拒改共用帳號 `device`）
+2. **mqttgo.io:1883**（台灣 MQTT Go，明文）
+3. **broker.emqx.io:1883**（EMQX 公共，明文）
 
-（`broker.hoban.tw`〔齁斑社企〕已於 2026-09-19 移除：帳密為佔位符，App 與韌體都
-連不上。若日後取得真帳密要加回，App 與韌體要同步且帳密改讀設定檔而非寫死。）
+- 專屬帳號＝device id，密碼由韌體用 `secrets.h` 的秘密值以 HMAC 推導；`secrets.h` 不進版控，
+  **含秘密值的 .bin 只准上傳到 HoLuCam 後台 `/cfw/`**（`publish.py` 會擋 GitHub／Firebase）。細節見 `ho_relay2/readme.md`「MQTT broker 與帳號」
+  與 `.claude/rules/mqtt-selfhosted-tls.md`
+- 自架 broker 的 ACL：只能寫 `hoban/<自己的 id>/status` 與 `hoban/<自己的 id>/mifi`、讀 `hoban/<自己的 id>/control`，
+  沒權限的發佈會被**靜默丟棄**；LWT 也必須設在自己的 status 主題
+- 1.12.x 以前（與 hoRelay1／hoRelay3）仍是舊清單，只連公共 broker；
+  `mqtt.eclipseprojects.io`、`broker.hivemq.com` 已從 hoRelay2 移除（一個不回應、一個握手約 9 秒）
 
 #### 智慧連線機制
 
-1. **優先順序**:
-   - 自訂伺服器（如有設定）
-   - 上次成功的伺服器
-   - 循環測試所有預設伺服器（1 秒快速測試）
+hoRelay2（`smartConnectStep()`，每次只試一次連線，間隔 10 秒）：
 
-2. **重連策略**:
-   - 失敗 3 次自動切換到下一個伺服器
-   - 持續嘗試直到連線成功
+1. **優先順序**：自訂伺服器（如有設定，且不是公共 broker 主機；App 配對預設帶 mqttgo.io，不算）→ 自架 broker（專屬 → 共用）→ 公共 broker 依序
+2. 自架 broker 要「有秘密值、NTP 已對時、free heap ≥ 60 KB」才試，不合格零成本跳過
+3. 連在公共 broker 或自架共用帳號時，每 10 分鐘試著回到「自架＋專屬」
 
 #### MQTT 主題架構
 
@@ -138,7 +139,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - `firmware_version`: 韌體版本
   - `wifi`: WiFi 資訊（SSID, IP, RSSI）
   - `mqtt`: MQTT 連線資訊
-  - `device`: 設備資訊（記憶體、運行時間）
+  - `device`: 設備資訊（`relay`；hoRelay2 1.13.0 起有 `free_heap`）
+  - `server`: 實際連上的 broker
+  - `cred`: hoRelay2 1.13.0 起，`own`（自架＋專屬）／`shared`（自架＋共用）／`public`（公共或自訂），**App 端要容忍缺席**
   - `battery`: 電量（hoRelay2 且焊了分壓模組才有，**App 端必須容忍這個物件缺席**）
     - `mv`: 電池電壓（毫伏）
     - `percent`: 電量百分比，走 2S 鋰電放電曲線查表，非線性換算
@@ -165,6 +168,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - `cell`（目前只有 hbapi 機種有，**訂閱端要容忍缺席**）：`mode`（如 `"LTE"`、`"No Service"`）、`operator`（電信業者）、`signal`（訊號格數）、`sim`（1 = 正常）、`internet`（1 = 已連網）
   - `valid`: 連續讀取失敗 3 次轉 false；`age`: 距上次讀到的秒數
 - 同一台分享器下有多台控制器時，每台都會發到同一個 topic
+- **hoRelay2 1.13.0 起，用專屬帳號連自架 broker（cred=own）時改發 `hoban/<控制器 id>/mifi`**（payload 相同；ACL 不准寫別的 id），其他照舊
 - 流程、陷阱與限制見 `ho_relay2/readme.md` 1.10.x～1.11.1 與 `.claude/rules/mifi-asr-login-quirks.md`
 
 ### 4. OTA 韌體更新
@@ -271,8 +275,9 @@ arduino-cli upload -p COM3 --fqbn esp32:esp32:esp32c3 ho_relay2
 - 結果變數使用 `res` 而非 `result`
 
 ### MQTT 認證
-- **預設伺服器**: 帳密寫死在韌體中（`DEFAULT_SERVERS` 陣列）
-- **自訂伺服器**: 透過 BLE 或 Web 介面配置，儲存在 EEPROM
+- **公共 broker**: 無帳密
+- **自架 broker（hoRelay2）**: 帳號＝device id、密碼由 `secrets.h` 秘密值推導；共用帳號密碼也在 `secrets.h`
+- **自訂伺服器**: 透過 BLE 或 Web 介面配置，儲存在 EEPROM（hoRelay2 1.13.0 起帳密各 64 bytes，位址表見 `ho_relay2/readme.md`）
 
 ### 記憶體管理
 - 使用 `StaticJsonDocument` 而非 `DynamicJsonDocument` 以避免記憶體碎片
@@ -315,7 +320,7 @@ hoRelay2 另有**開機按鈕自檢**（`checkStuckButtons()`）：開機取樣 
 
 - **BLE 配對**: App 透過 BLE 傳送 WiFi 設定
 - **MQTT 控制**: App 訂閱相同的 MQTT 主題進行控制
-- **多伺服器**: 韌體和 App 使用相同的 5 個伺服器列表
+- **多伺服器**: 韌體與 App 的 broker 清單要同步（hoRelay2 1.13.0 改清單後，App 端 `multi_mqtt_service.dart` 另案處理）
 - **狀態同步**: 透過 MQTT 訊息實時同步設備狀態
 
 ## 版本號規則（強制）
