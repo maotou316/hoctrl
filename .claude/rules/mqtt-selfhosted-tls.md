@@ -26,8 +26,9 @@ broker 只讓專屬帳號寫 `hoban/<自己的 id>/status`、讀 `hoban/<自己�
 
 - LWT 設到別的主題，連線不會被拒，但斷線時那則 LWT 會被丟掉 → 後台永遠看不到離線
 - 舊版 MAC 反序的 control 主題只在公共 broker 上訂；在自架 broker 上訂閱會被拒（SUBACK 0x80）
-- 隨身 WiFi 代發的 `hoban/HOBAN-MIFI-.../status` 在自架 broker 上**會被丟掉**（不是自己的 id）。
-  1.13.0 沒處理，後台要看分享器電量得等 broker 的 ACL 開放或改主題
+- 隨身 WiFi 代發的 `hoban/HOBAN-MIFI-.../status` 不是自己的 id，照原本的 ACL 會被丟掉。
+  2026-12-12 決定由 **broker 端放行**（控制器帳號可寫 `hoban/HOBAN-MIFI-+/status`），韌體與主題格式不動。
+  broker 放行之前，連在自架 broker 的控制器發的分享器狀態後台都收不到
 
 ## 帳號被拒的判斷
 

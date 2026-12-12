@@ -232,6 +232,9 @@ RESET 按鈕 GPIO 1 內部短路）。副作用：「按住按鈕再上電」會
 - status、`server_changed` 新增 `cred`：`own`（自架＋專屬）、`shared`（自架＋共用）、`public`（公共或自訂伺服器）；
   `device.free_heap` 也開放回報，觀察 TLS 有沒有漏記憶體
 - LWT 一律設在 `hoban/<id>/status`（ACL 只允許寫這個主題，設到別處斷線時 LWT 會被丟掉）
+- 隨身 WiFi 代發的 `hoban/HOBAN-MIFI-…/status` 要靠 broker 端 ACL 放行（2026-12-12 決定，韌體不動）；
+  放行之前連在自架 broker 時，分享器狀態會被 broker 靜默丟掉
+- 含秘密值的版本暫不發 OTA（2026-12-12 決定），私有下載點之後再接
 
 逾時盤點（core 3.3.11、PubSubClient 2.8 原始碼確認，見 `prepareMqttClient()` 註釋）：
 TCP 5 秒（`setConnectionTimeout`，毫秒）＋ TLS 握手 10 秒（`setHandshakeTimeout`，**秒**）＋
