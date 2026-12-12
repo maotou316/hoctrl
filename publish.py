@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """
 hoRelay 韌體發布自動化腳本（支援 hoRelay1～3）
-此腳本會編譯韌體、上傳到 GitHub Releases / Firebase Storage，並登記發佈資料：
+此腳本會編譯韌體、上傳韌體檔，並登記發佈資料。
+韌體檔優先上傳到 HoLuCam 後台自己（/cfw/<型號>/<型號>_v<版本>.bin，需 HOLUCAM_FIRMWARE_PUBLISH_TOKEN）；
+沒設 token 或上傳失敗才退回 GitHub Releases / Firebase Storage。發佈資料登記到：
   - Firestore hoctrl：hoCtrl（齁控）App 讀這裡
   - HoLuCam 後台（MySQL FirmwareRelease）：HoLuCam App 與網頁後台現在以這裡為準
   - Firestore holucam-be6c6：只為還沒升級的舊版 HoLuCam App 保留
 
 環境變數（HoLuCam 後台登記用）:
-  HOLUCAM_FIRMWARE_PUBLISH_TOKEN  後台發版 token；沒設就略過後台登記（黃色警告，不中止發版）
+  HOLUCAM_FIRMWARE_PUBLISH_TOKEN  後台發版 token；有設就把韌體檔上傳到後台並登記，
+                                  沒設就改傳 GitHub Releases、略過後台登記（黃色警告，不中止發版）
                                   也可寫在同目錄的 publish_secrets.json（已 gitignore，
                                   格式見 publish_secrets.example.json）；環境變數優先
   HOLUCAM_API_BASE                後台網址，預設 https://holucam.neuter.online
@@ -340,7 +343,12 @@ def upload_to_firebase(bin_path, project_dir, model, version, changelog="更新"
         print_color(f"❌ 無法準備上傳檔 {renamed_file}：{e}", Colors.RED)
         return None
 
-    # 方法1: 使用 GitHub Releases (優先)
+    # 方法0: 上傳到 HoLuCam 後台自己（優先；需 HOLUCAM_FIRMWARE_PUBLISH_TOKEN）
+    holucam_url = upload_to_holucam(bin_path, model, version)
+    if holucam_url:
+        return holucam_url
+
+    # 方法1: 使用 GitHub Releases（沒設 token 或後台上傳失敗時的退路）
     if check_command('gh'):
         try:
             print_color("使用 GitHub Releases 上傳...", Colors.YELLOW)
@@ -1126,6 +1134,61 @@ def _holucam_error_detail(status, body):
         return (body.get('statusMessage') or f'HTTP {status}',
                 body.get('message') or str(body)[:500])
     return f'HTTP {status}', str(body)[:500]
+
+
+def upload_to_holucam(bin_path, model, version):
+    """把韌體檔上傳到 HoLuCam 後台（PUT /api/firmware-publish/files/{model}/{version}）。
+
+    成功回傳設備下載網址（{HOLUCAM_API_BASE}/cfw/...），沒設 token 或失敗回 None（呼叫端改走 GitHub）。
+    後台回傳的 md5 必須與本機檔案一致，不一致視同失敗——設備是靠 md5 確認映像檔沒壞。
+    """
+    token = _holucam_publish_token()
+    if not token:
+        print_color("未設定 HOLUCAM_FIRMWARE_PUBLISH_TOKEN，韌體檔改傳 GitHub Releases", Colors.YELLOW)
+        return None
+    problem = validate_holucam_token(token) or validate_holucam_api_base(_holucam_api_base())
+    if problem:
+        print_color(f"⚠ 無法上傳到 HoLuCam：{problem}", Colors.YELLOW)
+        return None
+
+    url = (f"{_holucam_api_base()}/api/firmware-publish/files/"
+           f"{urllib.parse.quote(model, safe='')}/{urllib.parse.quote(version, safe='')}")
+    print_color("上傳到 HoLuCam 後台...", Colors.YELLOW)
+    print_color(f"PUT {url}", Colors.GRAY)
+    try:
+        with open(bin_path, 'rb') as f:
+            data = f.read()
+        req = urllib.request.Request(
+            url,
+            data=data,
+            headers={'Authorization': f'Bearer {token}', 'Content-Type': 'application/octet-stream'},
+            method='PUT',
+        )
+        with urllib.request.urlopen(req, timeout=180) as res:
+            parsed = json.loads(res.read().decode('utf-8', errors='replace') or '{}')
+    except urllib.error.HTTPError as e:
+        try:
+            parsed = json.loads(e.read().decode('utf-8', errors='replace'))
+        except Exception:
+            parsed = {}
+        code, message = _holucam_error_detail(e.code, parsed)
+        print_color(f"⚠ HoLuCam 上傳失敗：HTTP {e.code} {code}：{message}", Colors.YELLOW)
+        return None
+    except Exception as e:
+        # 只印例外類別名稱，避免帶出 Authorization header（見 register_holucam_backend）
+        print_color(f"⚠ HoLuCam 上傳失敗：{type(e).__name__}", Colors.YELLOW)
+        return None
+
+    result = parsed.get('data') if isinstance(parsed, dict) else None
+    download_url = result.get('downloadUrl') if isinstance(result, dict) else None
+    remote_md5 = (result.get('md5') or '').lower() if isinstance(result, dict) else ''
+    local_md5 = compute_md5(bin_path)
+    if not download_url or remote_md5 != local_md5:
+        print_color(f"⚠ HoLuCam 上傳回應不正確（md5 本機 {local_md5}／後台 {remote_md5 or '無'}）", Colors.YELLOW)
+        return None
+    print_color("✓ 已上傳到 HoLuCam", Colors.GREEN)
+    print_color(f"下載 URL: {download_url}", Colors.WHITE)
+    return download_url
 
 
 def register_holucam_backend(model, version, download_url, changelog, min_version, md5):
