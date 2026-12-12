@@ -210,7 +210,7 @@ RESET 按鈕 GPIO 1 內部短路）。副作用：「按住按鈕再上電」會
 
 | 順位 | broker | 連線 | 帳號 |
 |---|---|---|---|
-| 0 | 自訂伺服器（App 經 BLE 設定才有） | port 8883 走 TLS，其他明文 | EEPROM 的 `mqttUsername`／`mqttPassword` |
+| 0 | 自訂伺服器（App 經 BLE 設定、且不是公共 broker 才算，見下） | port 8883 走 TLS，其他明文 | EEPROM 的 `mqttUsername`／`mqttPassword` |
 | 1 | `broker.hoban.tw:8883` | TLS（只信任 ISRG Root X1） | 專屬帳號 → 被拒改共用帳號 `device` |
 | 2 | `mqttgo.io:1883` | 明文 | 無 |
 | 3 | `broker.emqx.io:1883` | 明文 | 無 |
@@ -234,9 +234,15 @@ RESET 按鈕 GPIO 1 內部短路）。副作用：「按住按鈕再上電」會
 - status、`server_changed` 新增 `cred`：`own`（自架＋專屬）、`shared`（自架＋共用）、`public`（公共或自訂伺服器）；
   `device.free_heap` 也開放回報，觀察 TLS 有沒有漏記憶體
 - LWT 一律設在 `hoban/<id>/status`（ACL 只允許寫這個主題，設到別處斷線時 LWT 會被丟掉）
-- 隨身 WiFi 代發：連在自架 broker（cred 為 own／shared）時改發到 `hoban/<控制器自己的 id>/mifi`，
-  payload 與舊主題相同；連公共 broker 仍發 `hoban/HOBAN-MIFI-…/status`。broker ACL 是 `pattern write hoban/%u/mifi`，
-  後端只在自架 broker 訂 `hoban/+/mifi`。cred=shared 時發到 `hoban/device/mifi`，後端不收（推不出代發者），刻意如此
+- 隨身 WiFi 代發：只有 cred=own 時改發 `hoban/<控制器自己的 id>/mifi`（ACL `pattern write hoban/%u/mifi`，
+  後端只在自架 broker 訂 `hoban/+/mifi`）；cred=shared 與公共 broker 仍發 `hoban/HOBAN-MIFI-…/status`
+  （共用帳號 `device` 可寫 `hoban/+/status`，但它的 `%u` 是 device，寫不了別人的 `/mifi`）
+- **App 配對一律帶 `server`（預設 `mqttgo.io`）**，韌體 BLE 處理又一律設 `useCustomServer = true`。
+  所以 `customServerActive()` 把預設清單與舊清單的公共主機（mqttgo.io、broker.emqx.io、eclipse、hivemq、
+  broker.hoban.tw）排除，不當成自訂伺服器，否則用 App 配對的設備永遠輪不到自架 broker。EEPROM 照存不動
+- 從公共 broker 換回自架前，先在公共 broker 補發一則 retained offline（正常 DISCONNECT 不會觸發 LWT，
+  否則只連公共 broker 的舊版 App 會一直看到「在線」）
+- OTA 下載前若 MQTT 連在 TLS 而 free heap 低於 60 KB，先放掉 MQTT 那份 TLS 再下載
 
 逾時盤點（core 3.3.11、PubSubClient 2.8 原始碼確認，見 `prepareMqttClient()` 註釋）：
 TCP 5 秒（`setConnectionTimeout`，毫秒）＋ TLS 握手 10 秒（`setHandshakeTimeout`，**秒**）＋
@@ -271,6 +277,8 @@ TCP 5 秒（`setConnectionTimeout`，毫秒）＋ TLS 握手 10 秒（`setHandsh
 （core 3.3.11 `EEPROM.cpp`，新增的部分填 `0xFF`），`loadWiFiConfig()` 看到佈局版號不是 `0x13`
 就把舊 16 bytes 帳密搬進新欄位、寫入版號（序列埠印「EEPROM 佈局升級」，只會出現一次）。
 0～145 的欄位位置完全沒動，WiFi 與自訂伺服器設定不會遺失。
+【它擋不住什麼】core 3.3.11 的 `EEPROMClass::begin()` 放大時是先 `nvs_erase_key` 再寫回新 blob，
+升級後第一次開機剛好在這兩步之間斷電，整份設定（含 WiFi）會遺失，只能重新 BLE 配對。窗口只有一次 NVS 寫入，機率低。
 
 ---
 
@@ -288,7 +296,9 @@ TCP 5 秒（`setConnectionTimeout`，毫秒）＋ TLS 握手 10 秒（`setHandsh
 - App 自訂伺服器的帳密由 16 放大到 64 bytes（EEPROM 改 320 bytes，舊版設定自動搬移，見「EEPROM 佈局」）；
   自訂伺服器 port 8883 自動走 TLS（只信任 ISRG Root X1，非 Let's Encrypt 憑證會握手失敗後往下試）
 - status 新增 `server`（`publishStatus()` 原本沒有）、`cred`、`device.free_heap`；`server_changed` 新增 `cred`
-- 隨身 WiFi 代發：連自架 broker 時改發 `hoban/<自己的 id>/mifi`（配合後端 PR #405 與 broker ACL），公共 broker 照舊
+- 隨身 WiFi 代發：cred=own 時改發 `hoban/<自己的 id>/mifi`（配合後端 PR #405 與 broker ACL），其他照舊
+- App 存成「自訂伺服器」的公共主機（App 預設帶 mqttgo.io）不再當自訂伺服器，否則自架 broker 永遠輪不到
+- 換回自架前在公共 broker 補發 retained offline；OTA 下載前 heap 不足時先放掉 MQTT 的 TLS
 - 開機、每次重連前、TLS 連線前印 free heap
 - `publish.py`：`secrets.h` 有值時只上傳 HoLuCam 後台、不退回公開網址；新增 `--keep-version`（不自動加 1，發 1.13.0 用）
 - **實測狀態**：沒有／有測試用 `secrets.h` 兩種都編譯通過（app0 用量約 74.8%）；

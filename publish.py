@@ -193,6 +193,10 @@ def check_no_public_secret(project_dir):
         return None
     with open(path, encoding='utf-8', errors='replace') as f:
         text = f.read()
+    # 去掉註解再判斷：secrets.h.example 的說明文字本身就含巨集名稱，照抄出來的檔案不該因此誤判。
+    # 只去 // 與 /* */；字串裡剛好有 // 會被截掉 → 對不上空字串的樣式 → 照樣當成有值（fail-closed）
+    text = re.sub(r'/\*.*?\*/', '', text, flags=re.DOTALL)
+    text = re.sub(r'//[^\n]*', '', text)
     for name in ('HOBAN_MQTT_SECRET', 'HOBAN_MQTT_SHARED_PASS'):
         if name not in text:
             continue

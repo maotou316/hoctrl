@@ -1301,16 +1301,15 @@ String mifiDeviceId() {
 void publishMifiStatus() {
   if (!mqttClient.connected()) return;
   String id = mifiDeviceId();
-  // 主題依 broker 而不同，payload 完全相同（device_id 標明哪台分享器）：
-  // - 公共 broker：hoban/HOBAN-MIFI-<MAC>/status（1.11.3 起的舊主題，不動）
-  // - 自架 broker（cred 為 own／shared）：hoban/<控制器自己的 id>/mifi。
-  //   自架 broker 的 ACL 只准每台寫 hoban/%u/status 與 hoban/%u/mifi，發到分享器的主題會被
-  //   靜默丟掉；後端只在自架 broker 訂 hoban/+/mifi（holucam_backend .claude/rules/mifi-router.md）。
-  //   共用帳號 device 發的 hoban/device/mifi 後端不收（主題 id 不是控制器格式），
-  //   所以 cred=shared 時分享器狀態後台看不到，這是刻意的（推不出是哪台控制器代發）。
-  bool selfHostedNow = (activeCred == CRED_OWN || activeCred == CRED_SHARED);
-  String topic = selfHostedNow ? String("hoban/") + getDeviceId() + "/mifi"
-                               : "hoban/" + id + "/status";
+  // 主題依連線帳號而不同，payload 完全相同（device_id 標明哪台分享器）：
+  // - 自架 broker＋專屬帳號（cred=own）：hoban/<控制器自己的 id>/mifi。
+  //   ACL 是 pattern write hoban/%u/mifi，只准寫自己的；後端只在自架 broker 訂 hoban/+/mifi
+  //   （holucam_backend .claude/rules/mifi-router.md），舊主題推不出代發者，在這裡會被丟掉。
+  // - 自架 broker＋共用帳號（cred=shared）與公共 broker：舊主題 hoban/HOBAN-MIFI-<MAC>/status。
+  //   共用帳號 device 的 ACL 是 topic write hoban/+/status，寫得了舊主題；
+  //   它的 %u 是 "device"，寫不了 hoban/<控制器 id>/mifi。
+  String topic = (activeCred == CRED_OWN) ? String("hoban/") + getDeviceId() + "/mifi"
+                                          : "hoban/" + id + "/status";
 
   StaticJsonDocument<768> doc;
   doc["device_id"] = id;
@@ -2967,17 +2966,32 @@ void publishServerChangeEvent(const char* switchType, const char* server) {
 
 // 實際送出 CONNECT。LWT 一律設在 hoban/<id>/status：自架 broker 的 ACL 只允許寫這個主題，
 // 設到別的主題時連線照樣成功，但斷線時那則 LWT 會被 broker 靜默丟掉，後台就看不到離線。
+// LWT 與「主動離開前補發」共用同一份 offline 內容
+static void buildOfflinePayload(const char* server, char* out, size_t outSize) {
+  StaticJsonDocument<128> offlineDoc;
+  offlineDoc["device_id"] = getDeviceId();
+  offlineDoc["status"] = "offline";
+  offlineDoc["server"] = server;
+  offlineDoc["timestamp"] = millis() / 1000;
+  serializeJson(offlineDoc, out, outSize);
+}
+
+void publishOfflineRetained() {
+  if (!mqttClient.connected()) return;
+  String statusTopic = String("hoban/") + getDeviceId() + "/status";
+  char buf[128];
+  const char* server = activeMqttServer ? activeMqttServer : "";
+  buildOfflinePayload(server, buf, sizeof(buf));
+  bool ok = mqttClient.publish(statusTopic.c_str(), buf, true);
+  Serial.printf("離開 %s 前補發 retained offline：%s\n", server, ok ? "成功" : "失敗");
+}
+
 bool mqttConnectWithLwt(const char* server, const char* user, const char* pass) {
   const char* deviceId = getDeviceId();
   String statusTopic = String("hoban/") + deviceId + "/status";
 
-  StaticJsonDocument<128> offlineDoc;
-  offlineDoc["device_id"] = deviceId;
-  offlineDoc["status"] = "offline";
-  offlineDoc["server"] = server;
-  offlineDoc["timestamp"] = millis() / 1000;
   char offlineBuffer[128];
-  serializeJson(offlineDoc, offlineBuffer);
+  buildOfflinePayload(server, offlineBuffer, sizeof(offlineBuffer));
 
   return mqttClient.connect(deviceId, user, pass,
                             statusTopic.c_str(), 1, true,
@@ -2999,6 +3013,11 @@ void reportConnectTime(unsigned long startTime) {
 // 快速連接指定索引的預設伺服器。
 // 自架那台由 useShared 決定帳號：false → 專屬（hoban-xxxx），true → 共用 device。
 // 失敗後呼叫端看 mqttClient.state()：4／5 代表帳號被拒，其他是網路／TLS 問題。
+// 最近一次連線失敗當下的 PubSubClient state。失敗後的 prepareMqttClient() 會呼叫
+// mqttClient.disconnect()，而 PubSubClient 2.8 的 disconnect() 無條件把 _state 寫成 -1，
+// 之後再讀 state() 就看不到 CONNACK 的 4／5 了 → 一定要在清理之前存下來。
+static int lastMqttConnectState = 0;
+
 bool quickConnectToIndex(int index, bool useShared) {
   if (index < 0 || index >= DEFAULT_SERVER_COUNT) return false;
 
@@ -3034,7 +3053,8 @@ bool quickConnectToIndex(int index, bool useShared) {
     return true;
   }
 
-  Serial.printf("失敗 ✗（state=%d，%lu ms）\n", mqttClient.state(), millis() - startTime);
+  lastMqttConnectState = mqttClient.state();
+  Serial.printf("失敗 ✗（state=%d，%lu ms）\n", lastMqttConnectState, millis() - startTime);
   if (cfg.tls) {
     char err[100] = "";
     int code = tlsClient.lastError(err, sizeof(err));
@@ -3097,6 +3117,7 @@ static bool mqttCustomTried = false;    // 這一輪是否已經試過自訂伺�
 static bool mqttSelfUseShared = false;  // 這一輪自架 broker 的專屬帳號已被拒，改用共用帳號
 static int mqttRoundStart = 0;          // 這一輪從哪一台開始
 static bool mqttRoundWrapped = false;   // 剛剛整輪都試完（smartConnect() 用來判斷何時停）
+static bool lastTimeReady = false;      // 上次看到的對時狀態（maybeReturnToSelfHosted() 判斷「剛對時」）
 
 void resetMqttProbe() {
   mqttProbeOffset = 0;
@@ -3113,15 +3134,37 @@ void startNextMqttRoundAfter(int index) {
 }
 
 // 帳號被拒：PubSubClient 的 MQTT_CONNECT_BAD_CREDENTIALS(4)／MQTT_CONNECT_UNAUTHORIZED(5)
+// 讀的是 quickConnectToIndex() 清理前存下的值，不是 mqttClient.state()（清理後恆為 -1）
 static bool lastConnectRejected() {
-  int s = mqttClient.state();
+  int s = lastMqttConnectState;
   return s == MQTT_CONNECT_BAD_CREDENTIALS || s == MQTT_CONNECT_UNAUTHORIZED;
+}
+
+// 「真的自訂伺服器」：App 配對時一律帶 "server"（預設 mqttgo.io），BLE 處理又無條件設
+// useCustomServer = true → 幾乎每台都把公共 broker 存成自訂伺服器，自架那台永遠輪不到。
+// 所以 server 是預設清單或舊版清單裡的公共主機時，不當成自訂伺服器（EEPROM 照存不動，
+// 降版回 1.12.x 行為不變）。
+// 【它擋不住什麼】只比主機名稱（不分大小寫），使用者用 IP 或別名指到同一台公共 broker 時仍算自訂。
+static const char* const KNOWN_PUBLIC_HOSTS[] = {
+  "mqttgo.io", "broker.emqx.io", "mqtt.eclipseprojects.io", "broker.hivemq.com", "broker.hoban.tw",
+};
+
+bool customServerActive() {
+  if (!useCustomServer || mqttServer[0] == '\0') return false;
+  for (size_t i = 0; i < sizeof(KNOWN_PUBLIC_HOSTS) / sizeof(KNOWN_PUBLIC_HOSTS[0]); i++) {
+    if (strcasecmp(mqttServer, KNOWN_PUBLIC_HOSTS[i]) == 0) return false;
+  }
+  return true;
 }
 
 // 試一次（一台、一種帳號）。回傳 true 代表連上。
 bool smartConnectStep() {
+  // 任何一次連線嘗試都已經用當下的對時狀態判斷過自架資格，
+  // 「剛對時」只對之後才完成的對時成立（否則開機或斷線期間對時完成，連上後會多斷一次）
+  lastTimeReady = isTimeReady();
+
   // 1. 有自訂伺服器時，這一輪優先試它一次
-  if (useCustomServer && strlen(mqttServer) > 0 && !mqttCustomTried) {
+  if (customServerActive() && !mqttCustomTried) {
     mqttCustomTried = true;
     Serial.println("MQTT 重連：嘗試自訂伺服器");
     if (quickConnectCustom()) {
@@ -3235,7 +3278,6 @@ void connectToMQTT() {
 // 【它擋不住什麼】TCP 通了不代表 TLS 與帳號都會過，失敗時這一輪照常退回公共 broker，
 // 最多多掉線一輪（約 10～30 秒）；DNS 不受 3 秒逾時管。
 static unsigned long nextSelfHostProbeAt = 0;  // 0 = 還沒排定
-static bool lastTimeReady = false;
 
 void scheduleSelfHostProbe() {
   nextSelfHostProbeAt = millis() + SELFHOST_RETURN_PROBE_MS;
@@ -3250,7 +3292,7 @@ void maybeReturnToSelfHosted() {
 
   // 已經是最佳狀態，或連的是自訂伺服器：不需要動
   if (activeCred == CRED_OWN) return;
-  if (useCustomServer && activeMqttServer == mqttServer) return;
+  if (customServerActive() && activeMqttServer == mqttServer) return;
 
   unsigned long now = millis();
   if (nextSelfHostProbeAt == 0) {  // 剛連上，還沒排定
@@ -3274,6 +3316,9 @@ void maybeReturnToSelfHosted() {
     Serial.printf("回到自架探測：%s:%d %s（%lu ms）\n", self.server, self.port,
                   reachable ? "可連" : "不通", millis() - t0);
     if (!reachable) return;
+    // 正常 DISCONNECT 不會觸發 LWT，公共 broker 上的 retained "online" 會永遠留著，
+    // 只連公共 broker 的舊版 App 會以為設備在那裡、下指令卻沒人收。先補一則 retained offline。
+    publishOfflineRetained();
   } else {
     Serial.println("目前用自架共用帳號，斷線重試專屬帳號");
   }
@@ -3356,6 +3401,16 @@ void startFirmwareUpdate(const char* downloadUrl, const char* expectedMd5) {
     String statusTopic = "hoban/" + deviceId + "/status";
     mqttClient.publish(statusTopic.c_str(), "updating", true);
     Serial.println("已發送更新開始狀態到 MQTT");
+  }
+
+  // 下載還要再開一份 TLS（約 40 KB）。MQTT 正連在 TLS（自架 broker）而 heap 不夠時，
+  // 先把 MQTT 那份放掉，否則三次重試都會握手失敗 → 連自架的設備全部無法 OTA。
+  // 代價：之後的 update_success／update_failed 發不出去（下載期間本來就不跑 mqttClient.loop()，
+  // 久了也會被 broker 踢），失敗時 loop() 會照常重連。
+  printHeap("OTA 下載前");
+  if (tlsClient.connected() && ESP.getFreeHeap() < TLS_MIN_FREE_HEAP) {
+    Serial.println("heap 不足以同時維持兩份 TLS，先斷開 MQTT（TLS）再下載");
+    prepareMqttClient(false);
   }
   
   // 使用 HTTPClient

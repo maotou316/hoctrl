@@ -28,15 +28,25 @@ broker 只讓專屬帳號寫 `hoban/<自己的 id>/status`、讀 `hoban/<自己�
 
 - LWT 設到別的主題，連線不會被拒，但斷線時那則 LWT 會被丟掉 → 後台永遠看不到離線
 - 舊版 MAC 反序的 control 主題只在公共 broker 上訂；在自架 broker 上訂閱會被拒（SUBACK 0x80）
-- 隨身 WiFi 代發：自架 broker 上改發 `hoban/<自己的 id>/mifi`（後端 PR #405 的協定，ACL `pattern write hoban/%u/mifi`）；
+- 隨身 WiFi 代發：只有專屬帳號（cred=own）改發 `hoban/<自己的 id>/mifi`（後端 PR #405 的協定，ACL `pattern write hoban/%u/mifi`）；
   發到舊的 `hoban/HOBAN-MIFI-.../status` 會被丟掉。後端還要求「該控制器最後一則心跳來自自架 broker」
-  且 payload 的 `device_id` 等於控制器 status 的 `mifi_id` 才收。共用帳號發的 `hoban/device/mifi` 後端不收
+  且 payload 的 `device_id` 等於控制器 status 的 `mifi_id` 才收。共用帳號 `device` 的 `%u` 是 device，寫不了別人的 `/mifi`，
+  所以 cred=shared 時照舊發 `hoban/HOBAN-MIFI-.../status`（`device` 有 `topic write hoban/+/status`）
 
 ## 帳號被拒的判斷
+
+**不可以在清理之後才讀 `mqttClient.state()`**：PubSubClient 2.8 的 `disconnect()` 無條件把 `_state` 寫成 -1，
+而連線失敗後 `prepareMqttClient()` 一定會呼叫它。第一版就是這樣讓「被拒改用共用帳號」永遠走不到
+（序列埠照印 `state=5`，看起來一切正常）。現在存在 `lastMqttConnectState`。
 
 PubSubClient `state()`：4（`MQTT_CONNECT_BAD_CREDENTIALS`）、5（`MQTT_CONNECT_UNAUTHORIZED`）。
 2026-12-12 實測 broker.hoban.tw 對錯誤帳密（專屬、共用都一樣）回 CONNACK `20 02 00 05`。
 其他 state（-2 TCP/TLS 失敗、-4 逾時）是網路問題，不試共用帳號，直接換下一家。
+
+## App 配對帶來的「自訂伺服器」
+
+App（hoctrl `add_device_page.dart`）配對時一律送 `server`（預設 `mqttgo.io`），韌體一律設 `useCustomServer`。
+判斷自訂伺服器一律用 `customServerActive()`（排除公共主機），不要直接看 `useCustomServer`。
 
 ## TLS
 

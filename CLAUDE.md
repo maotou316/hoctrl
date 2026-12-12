@@ -109,7 +109,7 @@ hoRelay2（1.13.0 起）的預設清單 + 自訂伺服器：
 
 hoRelay2（`smartConnectStep()`，每次只試一次連線，間隔 10 秒）：
 
-1. **優先順序**：自訂伺服器（如有設定）→ 自架 broker（專屬 → 共用）→ 公共 broker 依序
+1. **優先順序**：自訂伺服器（如有設定，且不是公共 broker 主機；App 配對預設帶 mqttgo.io，不算）→ 自架 broker（專屬 → 共用）→ 公共 broker 依序
 2. 自架 broker 要「有秘密值、NTP 已對時、free heap ≥ 60 KB」才試，不合格零成本跳過
 3. 連在公共 broker 或自架共用帳號時，每 10 分鐘試著回到「自架＋專屬」
 
@@ -168,7 +168,7 @@ hoRelay2（`smartConnectStep()`，每次只試一次連線，間隔 10 秒）：
 - `cell`（目前只有 hbapi 機種有，**訂閱端要容忍缺席**）：`mode`（如 `"LTE"`、`"No Service"`）、`operator`（電信業者）、`signal`（訊號格數）、`sim`（1 = 正常）、`internet`（1 = 已連網）
   - `valid`: 連續讀取失敗 3 次轉 false；`age`: 距上次讀到的秒數
 - 同一台分享器下有多台控制器時，每台都會發到同一個 topic
-- **hoRelay2 1.13.0 起，連在自架 broker 時改發 `hoban/<控制器 id>/mifi`**（payload 相同；ACL 不准寫別的 id），連公共 broker 照舊
+- **hoRelay2 1.13.0 起，用專屬帳號連自架 broker（cred=own）時改發 `hoban/<控制器 id>/mifi`**（payload 相同；ACL 不准寫別的 id），其他照舊
 - 流程、陷阱與限制見 `ho_relay2/readme.md` 1.10.x～1.11.1 與 `.claude/rules/mifi-asr-login-quirks.md`
 
 ### 4. OTA 韌體更新
