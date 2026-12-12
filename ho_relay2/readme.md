@@ -221,8 +221,10 @@ RESET 按鈕 GPIO 1 內部短路）。副作用：「按住按鈕再上電」會
 - **秘密值**放在 `ho_relay2/secrets.h`（`.gitignore` 已排除，格式見 `secrets.h.example`）：
   `HOBAN_MQTT_SECRET`（HMAC 秘密值）、`HOBAN_MQTT_SHARED_PASS`（共用帳號 `device` 的密碼）。
   沒有這個檔案也編得過，只是自架 broker 整台跳過
-- **含秘密值的 .bin 不可放公開網址**：`publish.py` 偵測到 `secrets.h` 有值會在改版號之前中止
-  （GitHub Release 與 Firebase 都是公開網址）。私有下載點接好之前，用 `flash.ps1` 在本機編譯燒錄
+- **含秘密值的 .bin 只准上傳到 HoLuCam 後台**（`/cfw/`）：`publish.py` 偵測到 `secrets.h` 有值時，
+  上傳 HoLuCam 失敗就中止，不退回 GitHub Release／Firebase；沒設 `HOLUCAM_FIRMWARE_PUBLISH_TOKEN` 則在改版號前中止。
+  `/cfw/` 不設 token、網址格式固定，**拿得到網址的人就下載得到**（後端 `controller-firmware-hosting.md` 的設計），
+  秘密值外流時要換新值並發新版（後端 `mqtt-device-account.md`）
 - 自架 broker 要「秘密值存在、NTP 已對時、free heap ≥ 60 KB」才會試，不合格零成本跳過
 - 專屬帳號被拒（CONNACK 4／5，尚未登錄或已退役）→ 下一步改共用帳號 → 也被拒就換公共 broker；
   「被拒」只記在這一輪，下一輪重試專屬帳號
@@ -232,9 +234,9 @@ RESET 按鈕 GPIO 1 內部短路）。副作用：「按住按鈕再上電」會
 - status、`server_changed` 新增 `cred`：`own`（自架＋專屬）、`shared`（自架＋共用）、`public`（公共或自訂伺服器）；
   `device.free_heap` 也開放回報，觀察 TLS 有沒有漏記憶體
 - LWT 一律設在 `hoban/<id>/status`（ACL 只允許寫這個主題，設到別處斷線時 LWT 會被丟掉）
-- 隨身 WiFi 代發的 `hoban/HOBAN-MIFI-…/status` 要靠 broker 端 ACL 放行（2026-12-12 決定，韌體不動）；
-  放行之前連在自架 broker 時，分享器狀態會被 broker 靜默丟掉
-- 含秘密值的版本暫不發 OTA（2026-12-12 決定），私有下載點之後再接
+- 隨身 WiFi 代發：連在自架 broker（cred 為 own／shared）時改發到 `hoban/<控制器自己的 id>/mifi`，
+  payload 與舊主題相同；連公共 broker 仍發 `hoban/HOBAN-MIFI-…/status`。broker ACL 是 `pattern write hoban/%u/mifi`，
+  後端只在自架 broker 訂 `hoban/+/mifi`。cred=shared 時發到 `hoban/device/mifi`，後端不收（推不出代發者），刻意如此
 
 逾時盤點（core 3.3.11、PubSubClient 2.8 原始碼確認，見 `prepareMqttClient()` 註釋）：
 TCP 5 秒（`setConnectionTimeout`，毫秒）＋ TLS 握手 10 秒（`setHandshakeTimeout`，**秒**）＋
@@ -286,8 +288,9 @@ TCP 5 秒（`setConnectionTimeout`，毫秒）＋ TLS 握手 10 秒（`setHandsh
 - App 自訂伺服器的帳密由 16 放大到 64 bytes（EEPROM 改 320 bytes，舊版設定自動搬移，見「EEPROM 佈局」）；
   自訂伺服器 port 8883 自動走 TLS（只信任 ISRG Root X1，非 Let's Encrypt 憑證會握手失敗後往下試）
 - status 新增 `server`（`publishStatus()` 原本沒有）、`cred`、`device.free_heap`；`server_changed` 新增 `cred`
+- 隨身 WiFi 代發：連自架 broker 時改發 `hoban/<自己的 id>/mifi`（配合後端 PR #405 與 broker ACL），公共 broker 照舊
 - 開機、每次重連前、TLS 連線前印 free heap
-- `publish.py`：`secrets.h` 有值時中止發版（秘密值會被編進 .bin，不可放公開網址）
+- `publish.py`：`secrets.h` 有值時只上傳 HoLuCam 後台、不退回公開網址；新增 `--keep-version`（不自動加 1，發 1.13.0 用）
 - **實測狀態**：沒有／有測試用 `secrets.h` 兩種都編譯通過（app0 用量約 74.8%）；
   電腦端確認 broker.hoban.tw 的憑證鏈只靠 ISRG Root X1 就能驗過、錯誤帳號回 CONNACK 5、
   演算法與測試向量相符。**尚未燒進控制器實測**，正式秘密值交付後要照驗收清單補驗

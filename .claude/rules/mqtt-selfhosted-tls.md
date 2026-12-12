@@ -13,9 +13,11 @@ paths:
 
 - `ho_relay2/secrets.h`（`HOBAN_MQTT_SECRET`、`HOBAN_MQTT_SHARED_PASS`）被 `.gitignore` 排除。repo 是公開的。
 - 秘密值會被編進 .bin，`strings` 就挖得出來。`publish.py` 的上傳目的地（公開 repo 的 GitHub Releases、
-  `make_public` 的 Firebase）都是公開網址，所以 `check_no_public_secret()` 在改版號之前中止發版。
-  **私有下載點接好之前，含秘密值的版本只能用 `flash.ps1` 在本機燒。**
-- `update:` 指令的網址會經過公共 broker 明文傳送，私有下載點也要能防「拿到網址就能下載」（例如有時效的簽章網址）。
+  `make_public` 的 Firebase）都是公開網址，所以 `check_no_public_secret()` 有值時，`publish.py` 只准上傳到
+  HoLuCam 後台（`/cfw/`），失敗就中止、**絕不退回** GitHub／Firebase；沒有 HoLuCam token 時在改版號之前中止。
+- **`/cfw/` 也不是祕密**：不設 token、網址格式固定（`/cfw/<型號>/<型號>_v<版號>.bin`），`update:` 指令的網址
+  又會經過公共 broker 明文傳送。後端已接受這個風險（`holucam_backend/.claude/rules/mqtt-device-account.md`：
+  秘密值外流就換新值、發新版）。它擋的是「被 GitHub 搜尋、列出」，不是「拿不到」。
 - `check_no_public_secret()` **擋不住什麼**：只看 `secrets.h` 這個檔名與兩個巨集；
   把秘密值寫死在 `.ino` 或改用別的檔名都擋不住。看不懂的寫法一律當成有值（fail-closed）。
 
@@ -26,9 +28,9 @@ broker 只讓專屬帳號寫 `hoban/<自己的 id>/status`、讀 `hoban/<自己�
 
 - LWT 設到別的主題，連線不會被拒，但斷線時那則 LWT 會被丟掉 → 後台永遠看不到離線
 - 舊版 MAC 反序的 control 主題只在公共 broker 上訂；在自架 broker 上訂閱會被拒（SUBACK 0x80）
-- 隨身 WiFi 代發的 `hoban/HOBAN-MIFI-.../status` 不是自己的 id，照原本的 ACL 會被丟掉。
-  2026-12-12 決定由 **broker 端放行**（控制器帳號可寫 `hoban/HOBAN-MIFI-+/status`），韌體與主題格式不動。
-  broker 放行之前，連在自架 broker 的控制器發的分享器狀態後台都收不到
+- 隨身 WiFi 代發：自架 broker 上改發 `hoban/<自己的 id>/mifi`（後端 PR #405 的協定，ACL `pattern write hoban/%u/mifi`）；
+  發到舊的 `hoban/HOBAN-MIFI-.../status` 會被丟掉。後端還要求「該控制器最後一則心跳來自自架 broker」
+  且 payload 的 `device_id` 等於控制器 status 的 `mifi_id` 才收。共用帳號發的 `hoban/device/mifi` 後端不收
 
 ## 帳號被拒的判斷
 

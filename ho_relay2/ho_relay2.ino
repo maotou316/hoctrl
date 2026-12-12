@@ -1301,7 +1301,16 @@ String mifiDeviceId() {
 void publishMifiStatus() {
   if (!mqttClient.connected()) return;
   String id = mifiDeviceId();
-  String topic = "hoban/" + id + "/status";
+  // 主題依 broker 而不同，payload 完全相同（device_id 標明哪台分享器）：
+  // - 公共 broker：hoban/HOBAN-MIFI-<MAC>/status（1.11.3 起的舊主題，不動）
+  // - 自架 broker（cred 為 own／shared）：hoban/<控制器自己的 id>/mifi。
+  //   自架 broker 的 ACL 只准每台寫 hoban/%u/status 與 hoban/%u/mifi，發到分享器的主題會被
+  //   靜默丟掉；後端只在自架 broker 訂 hoban/+/mifi（holucam_backend .claude/rules/mifi-router.md）。
+  //   共用帳號 device 發的 hoban/device/mifi 後端不收（主題 id 不是控制器格式），
+  //   所以 cred=shared 時分享器狀態後台看不到，這是刻意的（推不出是哪台控制器代發）。
+  bool selfHostedNow = (activeCred == CRED_OWN || activeCred == CRED_SHARED);
+  String topic = selfHostedNow ? String("hoban/") + getDeviceId() + "/mifi"
+                               : "hoban/" + id + "/status";
 
   StaticJsonDocument<768> doc;
   doc["device_id"] = id;

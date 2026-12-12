@@ -98,9 +98,9 @@ hoRelay2（1.13.0 起）的預設清單 + 自訂伺服器：
 3. **broker.emqx.io:1883**（EMQX 公共，明文）
 
 - 專屬帳號＝device id，密碼由韌體用 `secrets.h` 的秘密值以 HMAC 推導；`secrets.h` 不進版控，
-  **含秘密值的 .bin 不可放公開網址**（`publish.py` 會擋）。細節見 `ho_relay2/readme.md`「MQTT broker 與帳號」
+  **含秘密值的 .bin 只准上傳到 HoLuCam 後台 `/cfw/`**（`publish.py` 會擋 GitHub／Firebase）。細節見 `ho_relay2/readme.md`「MQTT broker 與帳號」
   與 `.claude/rules/mqtt-selfhosted-tls.md`
-- 自架 broker 的 ACL：只能寫 `hoban/<自己的 id>/status`、讀 `hoban/<自己的 id>/control`，
+- 自架 broker 的 ACL：只能寫 `hoban/<自己的 id>/status` 與 `hoban/<自己的 id>/mifi`、讀 `hoban/<自己的 id>/control`，
   沒權限的發佈會被**靜默丟棄**；LWT 也必須設在自己的 status 主題
 - 1.12.x 以前（與 hoRelay1／hoRelay3）仍是舊清單，只連公共 broker；
   `mqtt.eclipseprojects.io`、`broker.hivemq.com` 已從 hoRelay2 移除（一個不回應、一個握手約 9 秒）
@@ -168,6 +168,7 @@ hoRelay2（`smartConnectStep()`，每次只試一次連線，間隔 10 秒）：
 - `cell`（目前只有 hbapi 機種有，**訂閱端要容忍缺席**）：`mode`（如 `"LTE"`、`"No Service"`）、`operator`（電信業者）、`signal`（訊號格數）、`sim`（1 = 正常）、`internet`（1 = 已連網）
   - `valid`: 連續讀取失敗 3 次轉 false；`age`: 距上次讀到的秒數
 - 同一台分享器下有多台控制器時，每台都會發到同一個 topic
+- **hoRelay2 1.13.0 起，連在自架 broker 時改發 `hoban/<控制器 id>/mifi`**（payload 相同；ACL 不准寫別的 id），連公共 broker 照舊
 - 流程、陷阱與限制見 `ho_relay2/readme.md` 1.10.x～1.11.1 與 `.claude/rules/mifi-asr-login-quirks.md`
 
 ### 4. OTA 韌體更新
