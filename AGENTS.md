@@ -250,8 +250,8 @@ hoRelay2 的 `isUpdating` **不會**影響 LED（韌體更新中沿用當下的�
 # 設定上傳速度: 921600 (hoRelay2) / 115200 (hoRelay1)
 
 # 上傳韌體
-arduino-cli compile --fqbn esp32:esp32:esp32c3 ho_relay2
-arduino-cli upload -p COM3 --fqbn esp32:esp32:esp32c3 ho_relay2
+arduino-cli compile --fqbn "esp32:esp32:esp32c3:CDCOnBoot=cdc,CPUFreq=160,FlashMode=dio,FlashSize=4M,PartitionScheme=custom,UploadSpeed=921600" ho_relay2
+arduino-cli upload -p COM3 --fqbn "esp32:esp32:esp32c3:CDCOnBoot=cdc,CPUFreq=160,FlashMode=dio,FlashSize=4M,PartitionScheme=custom,UploadSpeed=921600" ho_relay2
 ```
 
 ### hoRelay2 特殊設定
