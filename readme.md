@@ -86,7 +86,7 @@ tools/compile_progress.sh ho_relay2
 # 不要進度條時的原始指令：
 # arduino-cli compile --fqbn "esp32:esp32:esp32c3:CDCOnBoot=cdc,CPUFreq=160,FlashMode=dio,FlashSize=4M,PartitionScheme=custom,UploadSpeed=921600" ho_relay2
 
-# 上傳韌體（要加 -v 才看得到 esptool 的 Writing ... % 進度；COM 埠會變，先用 arduino-cli board list 查）
+# 上傳韌體（建議改用 .\flash.ps1 -Model 2 -Upload：自動偵測 COM 埠、有進度、燒完硬重置；手動指令要加 -v 才看得到 esptool 的 Writing ... % 進度；COM 埠會變，先用 arduino-cli board list 查）
 arduino-cli upload -v -p COM6 --fqbn "esp32:esp32:esp32c3:CDCOnBoot=cdc,CPUFreq=160,FlashMode=dio,FlashSize=4M,PartitionScheme=custom,UploadSpeed=921600" ho_relay2
 ```
 

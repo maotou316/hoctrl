@@ -160,7 +160,7 @@ if ([string]::IsNullOrWhiteSpace($Port)) {
 
 # ── 燒錄 ──
 Write-Host "`n[2/2] 燒錄到 $Port …" -ForegroundColor Cyan
-& $cli upload -p $Port --fqbn $fqbn --input-dir $outDir $sketch
+& $cli upload -v -p $Port --fqbn $fqbn --input-dir $outDir $sketch
 if ($LASTEXITCODE -ne 0) {
     Write-Host "燒錄失敗" -ForegroundColor Red
     exit $LASTEXITCODE
