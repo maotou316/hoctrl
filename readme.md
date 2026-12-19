@@ -81,11 +81,13 @@ ESP32 系列開發板的動物管制遠端繼電器控制系統韌體專案。
 # 安裝 Arduino CLI
 # https://arduino.github.io/arduino-cli/
 
-# 編譯 hoRelay2
-arduino-cli compile --fqbn "esp32:esp32:esp32c3:CDCOnBoot=cdc,CPUFreq=160,FlashMode=dio,FlashSize=4M,PartitionScheme=custom,UploadSpeed=921600" ho_relay2
+# 編譯 hoRelay2（有進度條；arduino-cli 本身沒有，用 tools/compile_progress.sh，已內建完整 FQBN）
+tools/compile_progress.sh ho_relay2
+# 不要進度條時的原始指令：
+# arduino-cli compile --fqbn "esp32:esp32:esp32c3:CDCOnBoot=cdc,CPUFreq=160,FlashMode=dio,FlashSize=4M,PartitionScheme=custom,UploadSpeed=921600" ho_relay2
 
 # 上傳韌體
-arduino-cli upload -p /dev/ttyUSB0 --fqbn "esp32:esp32:esp32c3:CDCOnBoot=cdc,CPUFreq=160,FlashMode=dio,FlashSize=4M,PartitionScheme=custom,UploadSpeed=921600" ho_relay2
+arduino-cli upload -p COM6 --fqbn "esp32:esp32:esp32c3:CDCOnBoot=cdc,CPUFreq=160,FlashMode=dio,FlashSize=4M,PartitionScheme=custom,UploadSpeed=921600" ho_relay2
 ```
 
 ### 2. 配置設備
