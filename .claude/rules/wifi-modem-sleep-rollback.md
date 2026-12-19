@@ -31,5 +31,5 @@ paths:
 
 ## 編譯
 
-`PUBLISH_README.md` 的 `--fqbn esp32:esp32:esp32c3` 缺 `CDCOnBoot=cdc`，照抄會在
-`Serial.setTxTimeoutMs` 報錯。用 `ho_relay2/build/vscode/build.options.json` 裡的完整 FQBN。
+FQBN 只寫 `esp32:esp32:esp32c3`（缺 `CDCOnBoot=cdc`）會在 `Serial.setTxTimeoutMs` 報錯。
+直接跑 `.\flash.ps1`，或用 `flash.ps1` 的 `$configs` 裡的完整 FQBN。

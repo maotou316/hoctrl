@@ -32,7 +32,7 @@
 #define HOBAN_MQTT_SHARED_PASS ""
 #endif
 
-const char* firmwareVersion = "1.13.0"; // 當前韌體版本
+const char* firmwareVersion = "1.13.1"; // 當前韌體版本
 // uPesy ESP32 WROOM DevKit
 // LED 閃爍模式定義
 const unsigned long SHORT_BLINK = 200;  // 短閃持續時間 (毫秒)
@@ -2769,8 +2769,10 @@ void publishStatusWithServer(const char* server) {
   // 從前這裡不管成敗都印「已發布狀態」，害人以為訊息有送到 broker
   const bool publishSuccess = mqttClient.publish(statusTopic.c_str(), buffer, true);
 
+  String idUpper = deviceId;  // 只有日誌顯示大寫，實際 ID 與主題不變
+  idUpper.toUpperCase();
   Serial.printf("已發布狀態 (%s, 伺服器: %s) - %s\n",
-                deviceId, server, publishSuccess ? "成功" : "失敗");
+                idUpper.c_str(), server, publishSuccess ? "成功" : "失敗");
   if (!publishSuccess) {
     Serial.printf("  ⚠ 發布失敗，JSON %u bytes + topic %u bytes，檢查 setBufferSize()\n",
                   (unsigned)measureJson(doc), (unsigned)statusTopic.length());

@@ -284,6 +284,10 @@ TCP 5 秒（`setConnectionTimeout`，毫秒）＋ TLS 握手 10 秒（`setHandsh
 
 ## 版本記錄
 
+### 1.13.1
+
+- 序列埠「已發布狀態」日誌的設備編號改以大寫顯示（僅顯示，實際 ID 與 MQTT 主題不變）
+
 ### 1.13.0
 
 - **自架 MQTT broker `broker.hoban.tw:8883`（TLS）加回第一順位**，每台用自己算的專屬帳密登入；

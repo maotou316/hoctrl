@@ -120,7 +120,7 @@ chmod +x publish.sh
 ### 4. 編譯韌體
 使用 Arduino CLI 編譯：
 ```
-arduino-cli compile --fqbn esp32:esp32:esp32c3 --output-dir build ho_relay2
+arduino-cli compile --fqbn "esp32:esp32:esp32c3:CDCOnBoot=cdc,CPUFreq=160,FlashMode=dio,FlashSize=4M,PartitionScheme=custom,UploadSpeed=921600" --output-dir build ho_relay2
 ```
 
 ### 5. 上傳到 Firebase Storage
