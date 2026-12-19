@@ -13,7 +13,7 @@ arduino-cli compile -v "${extra[@]}" --fqbn "$fqbn" "$sketch" 2>&1 | tee "$log" 
     pct=$((n*100/total)); fill=$((pct/2))
     printf '\r[%-50s] %3d%% (%d/%d)' "$(printf '#%.0s' $(seq 1 $fill))" "$pct" "$n" "$total";; esac
 done
-echo
+printf "\r[%-50s] 100%%  完成%-20s\n" "$(printf "#%.0s" $(seq 1 50))" ""
 grep -E "^(Sketch|全域變數)|error:" "$log"
 c=$(grep -cE " -c |ar | -o .*\.elf" "$log"); [ "$c" -gt 100 ] && echo "$c" > "$cache"
 rm -f "$log"
