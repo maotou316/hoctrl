@@ -259,7 +259,7 @@ arduino-cli upload -v -p COM3 --fqbn "esp32:esp32:esp32c3:CDCOnBoot=cdc,CPUFreq=
 ### 燒錄（建議用 flash.ps1）
 
 ```powershell
-.\flash.ps1 -Model 2 -Upload                  # 編譯並燒錄 hoRelay2：自動偵測 COM 埠、顯示寫入進度、燒完自動硬重置
+.\flash.ps1 -Model 2 -Upload                  # 編譯並燒錄 hoRelay2：自動偵測 COM 埠、顯示寫入進度、燒完自動硬重置，最後列出韌體版本與設備編號
 .\flash.ps1 -Model 2 -Upload -SkipCompile     # 沿用上次編譯結果直接燒（量產多張板）
 .\flash.ps1 -Upload -Port COM9                # 手動指定埠
 ```
