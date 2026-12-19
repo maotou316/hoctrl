@@ -178,7 +178,35 @@ $esptool = Get-ChildItem "$env:LOCALAPPDATA\Arduino15\packages\esp32\tools\espto
 if ($null -ne $esptool) {
     Write-Host "硬重置 $Port，確保離開下載模式…" -ForegroundColor Cyan
     Start-Sleep -Milliseconds 500
-    & $esptool.FullName --chip auto -p $Port --after hard-reset chip-id 2>&1 | Select-String 'Hard resetting' | ForEach-Object { Write-Host "  $_" -ForegroundColor Green }
+    $resetOut = & $esptool.FullName --chip auto -p $Port --after hard-reset chip-id 2>&1 | Out-String
+    $resetOut -split "`n" | Select-String 'Hard resetting' | ForEach-Object { Write-Host "  $_" -ForegroundColor Green }
+
+    # ── 燒完列出版本與設備編號 ──
+    # 版本取自 .ino 原始碼（-SkipCompile 時是上次編譯時的版本，若 .ino 之後又改過上面會有紅字警告）
+    $ino = Join-Path $sketch ($cfg.Dir + '.ino')
+    $ver = '?'
+    if (Test-Path $ino) {
+        $src = Get-Content $ino -Raw -Encoding UTF8
+        if ($src -match 'firmwareVersion\s*=\s*"([^"]+)"') { $ver = $Matches[1] }
+        elseif ($src -match 'HO_SLAVE_FW_MAJOR\s+(\d+)' ) {
+            $mj = $Matches[1]
+            $mn = if ($src -match 'HO_SLAVE_FW_MINOR\s+(\d+)') { $Matches[1] } else { '?' }
+            $pa = if ($src -match 'HO_SLAVE_FW_PATCH\s+(\d+)') { $Matches[1] } else { '?' }
+            $ver = "$mj.$mn.$pa"
+        }
+    }
+    $mac = if ($resetOut -match 'MAC:\s*([0-9A-Fa-f:]{17})') { $Matches[1] } else { $null }
+    Write-Host "`n================ 燒錄結果 ================" -ForegroundColor Green
+    Write-Host "  型號：$($cfg.Label)"
+    Write-Host "  韌體版本：$ver"
+    if ($mac) {
+        Write-Host "  MAC：$($mac.ToUpper())"
+        # 設備 ID 格式 hoban-{MAC 小寫無冒號}（僅 hoRelay 系列確定同規則），顯示用大寫
+        if ($Model -in @('1','2','3')) { Write-Host "  設備編號：$(('hoban-' + ($mac -replace ':','')).ToUpper())" }
+    } else {
+        Write-Host "  （讀不到 MAC，無法列出設備編號）" -ForegroundColor Yellow
+    }
+    Write-Host "==========================================" -ForegroundColor Green
     Write-Host "之後要看 log 請用 .\monitor.ps1（dtr/rts 都關），不要開 IDE 的監視視窗" -ForegroundColor Yellow
 } else {
     Write-Host "找不到 esptool，略過硬重置；請手動按一下板上 RESET" -ForegroundColor Yellow
