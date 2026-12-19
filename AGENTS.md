@@ -256,6 +256,20 @@ tools/compile_progress.sh ho_relay2
 arduino-cli upload -v -p COM3 --fqbn "esp32:esp32:esp32c3:CDCOnBoot=cdc,CPUFreq=160,FlashMode=dio,FlashSize=4M,PartitionScheme=custom,UploadSpeed=921600" ho_relay2
 ```
 
+### 燒錄（建議用 flash.ps1）
+
+```powershell
+.\flash.ps1 -Model 2 -Upload                  # 編譯並燒錄 hoRelay2：自動偵測 COM 埠、顯示寫入進度、燒完自動硬重置
+.\flash.ps1 -Model 2 -Upload -SkipCompile     # 沿用上次編譯結果直接燒（量產多張板）
+.\flash.ps1 -Upload -Port COM9                # 手動指定埠
+```
+
+手動用 arduino-cli 燒錄時要加 `-v` 才看得到進度，埠號先用 `arduino-cli board list` 查（COM 埠每次插拔可能變）：
+
+```bash
+arduino-cli upload -v -p COM3 --fqbn "esp32:esp32:esp32c3:CDCOnBoot=cdc,CPUFreq=160,FlashMode=dio,FlashSize=4M,PartitionScheme=custom,UploadSpeed=921600" ho_relay2
+```
+
 ### hoRelay2 特殊設定
 
 由於使用自訂分區表，需要在 Arduino IDE 中：
