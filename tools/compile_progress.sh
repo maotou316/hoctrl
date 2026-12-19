@@ -3,7 +3,7 @@
 # arduino-cli 沒有進度條，這裡用 -v 輸出數編譯步驟，總數取上次的結果（首次用估計值）。
 sketch=${1:-ho_relay2}
 fqbn=${2:-"esp32:esp32:esp32c3:CDCOnBoot=cdc,CPUFreq=160,FlashMode=dio,FlashSize=4M,PartitionScheme=custom,UploadSpeed=921600"}
-shift 2 2>/dev/null; extra=("$@")
+[ $# -ge 2 ] && shift 2 || shift $#; extra=("$@")
 cache="$(dirname "$0")/.compile_total_$sketch"
 total=$(cat "$cache" 2>/dev/null || echo 400)
 log=$(mktemp)
