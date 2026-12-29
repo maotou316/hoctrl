@@ -32,7 +32,7 @@
 #define HOBAN_MQTT_SHARED_PASS ""
 #endif
 
-const char* firmwareVersion = "1.13.1"; // 當前韌體版本
+const char* firmwareVersion = "1.14.0"; // 當前韌體版本
 // uPesy ESP32 WROOM DevKit
 // LED 閃爍模式定義
 const unsigned long SHORT_BLINK = 200;  // 短閃持續時間 (毫秒)
@@ -45,6 +45,10 @@ const unsigned long PAIRING_BLINK = 200; // BLE 配對／設定已清除時的�
 unsigned long lastBlinkTime = 0;
 int blinkPattern = 0;  // 用於追蹤當前閃爍模式位置
 bool ledState = false;
+const unsigned long PANEL_LOCATE_FLASH_MS = 7000;
+const unsigned long PANEL_LOCATE_FLASH_INTERVAL_MS = 250;
+unsigned long panelLocateStartedAt = 0;
+bool panelLocateActive = false;
 
 #define SERVICE_UUID        "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
 #define CHARACTERISTIC_UUID "beb5483e-36e1-4688-b7f5-ea07361b26a8"
@@ -1461,6 +1465,10 @@ void waitForResetConfirm() {
 
 void blinkLED() {
   unsigned long currentTime = millis();
+  const unsigned long locateElapsed = currentTime - panelLocateStartedAt;
+  if (panelLocateActive && locateElapsed >= PANEL_LOCATE_FLASH_MS) {
+    panelLocateActive = false;
+  }
 
   if (bleConfigMode) {
     // BLE 配對模式（含長按清除設定後）：持續快閃 (200ms 間隔)，不設熄燈 timeout
@@ -1530,9 +1538,11 @@ void blinkLED() {
       digitalWrite(ledOnBoard, LOW);
     }
   } else {
-    // WiFi 和 MQTT 都已連接：LED 關閉
+    // WiFi 和 MQTT 都已連接：只有定位期間亮面板燈
     wifiDisconnectStart = 0;  // 重置斷線計時
-    digitalWrite(ledOnFace, LOW);
+    const bool panelLedOn = panelLocateActive &&
+                            (locateElapsed / PANEL_LOCATE_FLASH_INTERVAL_MS) % 2 == 0;
+    digitalWrite(ledOnFace, panelLedOn ? HIGH : LOW);
     digitalWrite(ledOnBoard, LOW);
   }
 }
@@ -1850,6 +1860,10 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
     } else if (message == "OFF") {
       Serial.println("→ 執行：關閉繼電器");
       relayOff();
+    } else if (message == "LOCATE") {
+      panelLocateStartedAt = millis();
+      panelLocateActive = true;
+      Serial.println("→ 執行：面板燈閃爍 7 秒定位");
     } else if (message == "reset") {
       Serial.println("收到重置命令，執行重置...");
       clearWiFiConfig();  // 清除 WiFi 設定並重啟

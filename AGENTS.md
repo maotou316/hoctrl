@@ -126,6 +126,7 @@ hoRelay2（`smartConnectStep()`，每次只試一次連線，間隔 10 秒）：
 |------|------|
 | `status` | 請求設備狀態回報 |
 | `ON` | 觸發繼電器動作（脈衝 1 秒） |
+| `LOCATE` | 面板燈閃爍 7 秒定位，不動繼電器；沒有專用回覆（hoRelay2 1.14.0 起，用 `retain=false` 送） |
 | `reset` | 重置設備配置 |
 | `update:{JSON}` | 韌體更新 |
 
@@ -199,6 +200,7 @@ hoRelay2 的實際行為（`blinkLED()`）：
 | WiFi 未連接 | `WiFi.status() != WL_CONNECTED` | 快閃 300ms（`QUICK_BLINK`），30 秒後熄燈省電 |
 | WiFi 已連、MQTT 未連 | — | 一長二短 |
 | WiFi 與 MQTT 都已連上 | — | 熄燈 |
+| 定位中（收到 `LOCATE`） | `panelLocateActive`，且 WiFi 與 MQTT 都已連上 | 只有面板燈每 250ms 切換亮滅，7 秒後熄燈 |
 | 長按重置確認中 | `isBlinking`（在 `loop()` 直接控腳，繞過 `blinkLED()`） | 閃爍 250ms（`BLINK_INTERVAL`），確認後長亮 0.7 秒 |
 
 配對模式 200ms 與 WiFi 未連接 300ms 刻意取不同值，肉眼可分辨兩種狀態。
