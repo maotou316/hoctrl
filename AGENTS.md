@@ -129,6 +129,7 @@ hoRelay2（`smartConnectStep()`，每次只試一次連線，間隔 10 秒）：
 | `LOCATE` | 面板燈閃爍 7 秒定位，不動繼電器；沒有專用回覆（hoRelay2 1.14.0 起，用 `retain=false` 送） |
 | `reset` | 重置設備配置 |
 | `update:{JSON}` | 韌體更新 |
+| `ON@<unix 毫秒>`、`update@<unix 毫秒>:{JSON}` | 同上，但超過 3 秒才送到就不執行並回報 `command_expired`（hoRelay2 1.15.0 起；狀態帶 `cmd_ts: true` 才可以送，舊韌體不認得） |
 
 #### 狀態回報
 
@@ -143,6 +144,7 @@ hoRelay2（`smartConnectStep()`，每次只試一次連線，間隔 10 秒）：
   - `device`: 設備資訊（`relay`；hoRelay2 1.13.0 起有 `free_heap`）
   - `server`: 實際連上的 broker
   - `cred`: hoRelay2 1.13.0 起，`own`（自架＋專屬）／`shared`（自架＋共用）／`public`（公共或自訂），**App 端要容忍缺席**
+  - `cmd_ts`: hoRelay2 1.15.0 起為 true，表示認得帶時間的指令
   - `battery`: 電量（hoRelay2 且焊了分壓模組才有，**App 端必須容忍這個物件缺席**）
     - `mv`: 電池電壓（毫伏）
     - `percent`: 電量百分比，走 2S 鋰電放電曲線查表，非線性換算

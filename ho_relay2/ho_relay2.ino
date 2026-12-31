@@ -14,6 +14,9 @@
 #include <MD5Builder.h>         // 隨身 WiFi 管理頁的 HTTP Digest 認證
 #include <base64.h>             // reqproc 方案隨身 WiFi 的登入密碼要 Base64
 #include <time.h>               // NTP 對時（自架 broker 的 TLS 驗證憑證效期要用）
+#include <sys/time.h>
+#include <esp_sntp.h>
+#include "command_time.h"
 #include "mbedtls/md.h"         // 自架 broker 專屬密碼：HMAC-SHA256
 #include "mbedtls/base64.h"
 
@@ -32,7 +35,7 @@
 #define HOBAN_MQTT_SHARED_PASS ""
 #endif
 
-const char* firmwareVersion = "1.14.0"; // 當前韌體版本
+const char* firmwareVersion = "1.15.0"; // 當前韌體版本
 // uPesy ESP32 WROOM DevKit
 // LED 閃爍模式定義
 const unsigned long SHORT_BLINK = 200;  // 短閃持續時間 (毫秒)
@@ -337,6 +340,15 @@ void waitForResetConfirm();
 void checkStuckButtons();
 bool anyResetButtonPressed();
 void publishStatus();
+
+// 過期回報要補發：伺服器卡住剛恢復時，後端多半還在重連（約 10 秒），只發一次會漏掉。
+// 後端與 App 送一次指令只認第一則回報，補發不會重複。
+static const char* expiredCommand = "";
+static int64_t expiredLateMs = 0;
+static int expiredReportsLeft = 0;
+static unsigned long expiredAt = 0;
+static unsigned long lastExpiredReportAt = 0;
+void reportExpiredCommand(bool now);
 bool smartConnectStep();
 void resetMqttProbe();
 void startNextMqttRoundAfter(int index);
@@ -1837,6 +1849,8 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
   Serial.println(message);
   Serial.print("長度: ");
   Serial.println(length);
+  const int64_t sentMs = takeCommandTime(message.begin());
+  message = message.c_str();  // 字串已在原地縮短，重算長度
 
   String expectedTopic = String("hoban/") + deviceId + "/control";
   // 舊版主題（MAC 反序）仍然受理，避免尚未更新的 App 無法控制
@@ -1851,7 +1865,18 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
     }
     Serial.println("✓ 主題匹配，處理指令...");
 
-    if (message == "status") {
+    // 先看可不可信再取時間：反過來的話，中間剛好校準會拿校準前的時間去判斷。
+    const bool clockTrusted = isClockTrusted();
+    const int64_t nowMs = unixMs();
+    // 又收到關門或更新：上一次的過期回報不再補發，否則會被當成這一次沒執行
+    if (message == "ON" || message.startsWith("update:")) expiredReportsLeft = 0;
+    if (commandExpired(sentMs, nowMs, clockTrusted)) {
+      expiredCommand = message == "ON" ? "ON" : "update";
+      expiredLateMs = nowMs - sentMs;
+      expiredAt = millis();
+      expiredReportsLeft = 4;
+      reportExpiredCommand(true);
+    } else if (message == "status") {
       Serial.println("→ 執行：發布狀態");
       publishStatus();  // 使用 JSON 格式發布狀態
     } else if (message == "ON") {
@@ -2070,6 +2095,8 @@ void setup()
 
 void loop()
 {
+  isClockTrusted();
+  reportExpiredCommand(false);
 
   // ── BLE 配網完成後的排程重啟 ──
   // onWrite() 不能就地重啟，否則 ATT 寫入回應送不出去（見 bleRestartAt 宣告）。
@@ -2693,6 +2720,7 @@ void publishStatus() {
   
   doc["server"] = activeMqttServer ? activeMqttServer : "";
   doc["cred"] = credModeName(activeCred);  // own／shared／public，後台用來追蹤升級進度
+  doc["cmd_ts"] = true;  // 認得帶時間的指令；後台與 App 看到這個才會送 ON@…
 
   // 設備狀態
   JsonObject device = doc.createNestedObject("device");
@@ -2756,6 +2784,7 @@ void publishStatusWithServer(const char* server) {
   doc["model"] = deviceModel;
   doc["server"] = server;  // 加入伺服器資訊
   doc["cred"] = credModeName(activeCred);  // own／shared／public
+  doc["cmd_ts"] = true;
   doc["timestamp"] = millis() / 1000;
 
   // WiFi 資訊
@@ -2798,8 +2827,14 @@ void publishStatusWithServer(const char* server) {
 // NTP 對時：TLS 要驗憑證效期，時間不對就一定握手失敗，所以沒對時前不試 TLS。
 // configTime() 只是啟動背景 SNTP，不會阻塞；之後 SNTP 會自己定期重新對時。
 static bool ntpStarted = false;
+static volatile bool ntpSynced = false;
+static volatile unsigned long lastNtpSyncAt = 0;
 void ensureNtpStarted() {
   if (ntpStarted || WiFi.status() != WL_CONNECTED) return;
+  sntp_set_time_sync_notification_cb([](struct timeval*) {
+    lastNtpSyncAt = millis();
+    ntpSynced = true;
+  });
   configTime(0, 0, "time.stdtime.gov.tw", "pool.ntp.org", "time.google.com");
   ntpStarted = true;
   Serial.println("NTP：已啟動背景對時");
@@ -2807,6 +2842,45 @@ void ensureNtpStarted() {
 
 bool isTimeReady() {
   return time(nullptr) > 1700000000;  // 2023-11 之後才算對過時（開機預設是 1970）
+}
+
+int64_t unixMs() {
+  struct timeval tv;
+  gettimeofday(&tv, nullptr);
+  return (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+}
+
+// 能不能拿時鐘判斷指令過期。SNTP 約每小時校準一次，太久沒校準時鐘會漂，寧可照舊執行。
+// loop() 也要定期呼叫：過期就清掉旗標，不然 millis() 約 49.7 天繞回後會誤判成剛校準過。
+bool isClockTrusted() {
+  const unsigned long syncedAt = lastNtpSyncAt;  // 先讀：校準 callback 可能插在中間，相減會變成極大值
+  if (ntpSynced && millis() - syncedAt >= 3UL * 3600 * 1000) ntpSynced = false;
+  return ntpSynced;
+}
+
+// 回報指令太晚送到、沒有執行。不 retained：重播會讓人以為剛剛又發生一次。
+void reportExpiredCommand(bool now) {
+  // 斷線很久才連回來就不補發了，舊回報會被當成剛按的那次沒執行
+  if (expiredReportsLeft > 0 && millis() - expiredAt > 60000) expiredReportsLeft = 0;
+  if (expiredReportsLeft <= 0 || !mqttClient.connected()) return;
+  if (!now && millis() - lastExpiredReportAt < 8000) return;
+  lastExpiredReportAt = millis();
+  expiredReportsLeft--;
+  Serial.printf("✗ 指令 %s 晚了 %lld ms 才送到，不執行\n", expiredCommand, (long long)expiredLateMs);
+  StaticJsonDocument<256> doc;
+  doc["device_id"] = getDeviceId();
+  doc["status"] = isUpdating ? "updating" : "online";
+  doc["version"] = firmwareVersion;
+  doc["model"] = deviceModel;
+  doc["cmd_ts"] = true;
+  doc["event"] = "command_expired";
+  doc["command"] = expiredCommand;
+  doc["late_ms"] = expiredLateMs;
+  doc["timestamp"] = millis() / 1000;
+  char buffer[256];
+  serializeJson(doc, buffer);
+  String statusTopic = String("hoban/") + getDeviceId() + "/status";
+  mqttClient.publish(statusTopic.c_str(), buffer, false);
 }
 
 void printHeap(const char* tag) {
@@ -2931,7 +3005,7 @@ void prepareMqttClient(bool tls) {
   // 序列埠卻照印「已發布狀態」。2026-08-16 實測：訂閱 45 秒只收到 3 則，而不是
   // 每 3 秒一則。放大到 512 才夠這份 JSON 用。
   // 1.10.3 加了 mifi 物件（隨身 WiFi 資訊與電量），最壞整包約 510 bytes，再放大到 768。
-  // 1.13.0 加 cred（約 15 bytes）與 device.free_heap（約 18 bytes），仍在 768 內
+  // 1.13.0 加 cred（約 15 bytes）與 device.free_heap（約 18 bytes），1.15.0 加 cmd_ts（14 bytes），仍在 768 內
   //（自架 broker 單包上限 8 KB，不是瓶頸）。
   mqttClient.setBufferSize(768);
 }
@@ -2968,6 +3042,7 @@ void publishServerChangeEvent(const char* switchType, const char* server) {
   doc["device_id"] = deviceId;
   doc["status"] = "online";
   doc["event"] = "server_changed";
+  doc["cmd_ts"] = true;  // 少了它，App 與後端會以為不支援帶時間的指令
   doc["switch_type"] = switchType;  // "default" 或 "custom"
   doc["server"] = server;
   doc["cred"] = credModeName(activeCred);
