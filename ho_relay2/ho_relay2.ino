@@ -1856,8 +1856,10 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
     }
     Serial.println("✓ 主題匹配，處理指令...");
 
+    // 先看可不可信再取時間：反過來的話，中間剛好校準會拿校準前的時間去判斷。
+    const bool clockTrusted = isClockTrusted();
     const int64_t nowMs = unixMs();
-    if (commandExpired(sentMs, nowMs, isClockTrusted())) {
+    if (commandExpired(sentMs, nowMs, clockTrusted)) {
       publishCommandExpired(message == "ON" ? "ON" : "update", nowMs - sentMs);
     } else if (message == "status") {
       Serial.println("→ 執行：發布狀態");
@@ -2078,6 +2080,7 @@ void setup()
 
 void loop()
 {
+  isClockTrusted();
 
   // ── BLE 配網完成後的排程重啟 ──
   // onWrite() 不能就地重啟，否則 ATT 寫入回應送不出去（見 bleRestartAt 宣告）。
@@ -2832,8 +2835,11 @@ int64_t unixMs() {
 }
 
 // 能不能拿時鐘判斷指令過期。SNTP 約每小時校準一次，太久沒校準時鐘會漂，寧可照舊執行。
+// loop() 也要定期呼叫：過期就清掉旗標，不然 millis() 約 49.7 天繞回後會誤判成剛校準過。
 bool isClockTrusted() {
-  return ntpSynced && millis() - lastNtpSyncAt < 3UL * 3600 * 1000;
+  const unsigned long syncedAt = lastNtpSyncAt;  // 先讀：校準 callback 可能插在中間，相減會變成極大值
+  if (ntpSynced && millis() - syncedAt >= 3UL * 3600 * 1000) ntpSynced = false;
+  return ntpSynced;
 }
 
 // 回報指令太晚送到、沒有執行。不 retained：重播會讓人以為剛剛又發生一次。
@@ -3014,6 +3020,7 @@ void publishServerChangeEvent(const char* switchType, const char* server) {
   doc["device_id"] = deviceId;
   doc["status"] = "online";
   doc["event"] = "server_changed";
+  doc["cmd_ts"] = true;  // 少了它，App 與後端會以為不支援帶時間的指令
   doc["switch_type"] = switchType;  // "default" 或 "custom"
   doc["server"] = server;
   doc["cred"] = credModeName(activeCred);

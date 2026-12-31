@@ -1,6 +1,7 @@
 // 跑法：g++ -std=c++17 -o /tmp/t tools/test_command_time.cpp && /tmp/t
 #undef NDEBUG
 #include <assert.h>
+#include <initializer_list>
 #include <stdio.h>
 #include "../ho_relay2/command_time.h"
 
@@ -16,7 +17,7 @@ int main() {
   take("ON@1798675200000", "ON", t);
   take("ON", "ON", 0);
   take("OFF", "OFF", 0);
-  take("ON@", "ON", 0);
+  for (const char* bad : {"ON@", "ON@0", "ON@-5", "ON@1xyz", "ON@1 ", "update@1", "update@:{}", "update@x:{}"}) take(bad, bad, 0);
   take("update@1798675200000:{\"url\":\"https://x/a@2.bin\"}", "update:{\"url\":\"https://x/a@2.bin\"}", t);
   take("update:{\"url\":\"https://x/a@2.bin\"}", "update:{\"url\":\"https://x/a@2.bin\"}", 0);
   assert(!commandExpired(t, t + 3000, true));
