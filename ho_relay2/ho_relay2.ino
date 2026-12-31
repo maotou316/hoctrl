@@ -346,6 +346,7 @@ void publishStatus();
 static const char* expiredCommand = "";
 static int64_t expiredLateMs = 0;
 static int expiredReportsLeft = 0;
+static unsigned long expiredAt = 0;
 static unsigned long lastExpiredReportAt = 0;
 void reportExpiredCommand(bool now);
 bool smartConnectStep();
@@ -1872,6 +1873,7 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
     if (commandExpired(sentMs, nowMs, clockTrusted)) {
       expiredCommand = message == "ON" ? "ON" : "update";
       expiredLateMs = nowMs - sentMs;
+      expiredAt = millis();
       expiredReportsLeft = 4;
       reportExpiredCommand(true);
     } else if (message == "status") {
@@ -2858,6 +2860,8 @@ bool isClockTrusted() {
 
 // 回報指令太晚送到、沒有執行。不 retained：重播會讓人以為剛剛又發生一次。
 void reportExpiredCommand(bool now) {
+  // 斷線很久才連回來就不補發了，舊回報會被當成剛按的那次沒執行
+  if (expiredReportsLeft > 0 && millis() - expiredAt > 60000) expiredReportsLeft = 0;
   if (expiredReportsLeft <= 0 || !mqttClient.connected()) return;
   if (!now && millis() - lastExpiredReportAt < 8000) return;
   lastExpiredReportAt = millis();
