@@ -340,6 +340,14 @@ void waitForResetConfirm();
 void checkStuckButtons();
 bool anyResetButtonPressed();
 void publishStatus();
+
+// 過期回報要補發：伺服器卡住剛恢復時，後端多半還在重連（約 10 秒），只發一次會漏掉。
+// 後端與 App 送一次指令只認第一則回報，補發不會重複。
+static const char* expiredCommand = "";
+static int64_t expiredLateMs = 0;
+static int expiredReportsLeft = 0;
+static unsigned long lastExpiredReportAt = 0;
+void reportExpiredCommand(bool now);
 bool smartConnectStep();
 void resetMqttProbe();
 void startNextMqttRoundAfter(int index);
@@ -1859,8 +1867,13 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
     // 先看可不可信再取時間：反過來的話，中間剛好校準會拿校準前的時間去判斷。
     const bool clockTrusted = isClockTrusted();
     const int64_t nowMs = unixMs();
+    // 又收到關門或更新：上一次的過期回報不再補發，否則會被當成這一次沒執行
+    if (message == "ON" || message.startsWith("update:")) expiredReportsLeft = 0;
     if (commandExpired(sentMs, nowMs, clockTrusted)) {
-      publishCommandExpired(message == "ON" ? "ON" : "update", nowMs - sentMs);
+      expiredCommand = message == "ON" ? "ON" : "update";
+      expiredLateMs = nowMs - sentMs;
+      expiredReportsLeft = 4;
+      reportExpiredCommand(true);
     } else if (message == "status") {
       Serial.println("→ 執行：發布狀態");
       publishStatus();  // 使用 JSON 格式發布狀態
@@ -2081,6 +2094,7 @@ void setup()
 void loop()
 {
   isClockTrusted();
+  reportExpiredCommand(false);
 
   // ── BLE 配網完成後的排程重啟 ──
   // onWrite() 不能就地重啟，否則 ATT 寫入回應送不出去（見 bleRestartAt 宣告）。
@@ -2843,8 +2857,12 @@ bool isClockTrusted() {
 }
 
 // 回報指令太晚送到、沒有執行。不 retained：重播會讓人以為剛剛又發生一次。
-void publishCommandExpired(const char* command, int64_t lateMs) {
-  Serial.printf("✗ 指令 %s 晚了 %lld ms 才送到，不執行\n", command, (long long)lateMs);
+void reportExpiredCommand(bool now) {
+  if (expiredReportsLeft <= 0 || !mqttClient.connected()) return;
+  if (!now && millis() - lastExpiredReportAt < 8000) return;
+  lastExpiredReportAt = millis();
+  expiredReportsLeft--;
+  Serial.printf("✗ 指令 %s 晚了 %lld ms 才送到，不執行\n", expiredCommand, (long long)expiredLateMs);
   StaticJsonDocument<256> doc;
   doc["device_id"] = getDeviceId();
   doc["status"] = isUpdating ? "updating" : "online";
@@ -2852,8 +2870,8 @@ void publishCommandExpired(const char* command, int64_t lateMs) {
   doc["model"] = deviceModel;
   doc["cmd_ts"] = true;
   doc["event"] = "command_expired";
-  doc["command"] = command;
-  doc["late_ms"] = lateMs;
+  doc["command"] = expiredCommand;
+  doc["late_ms"] = expiredLateMs;
   doc["timestamp"] = millis() / 1000;
   char buffer[256];
   serializeJson(doc, buffer);
