@@ -2,6 +2,7 @@
 paths:
   - "ho_relay2/*.ino"
   - "ho_relay2/readme.md"
+  - "ho_master1/*.ino"
 ---
 
 # hoRelay2 的 GPIO 1：電池 ADC 與 RESET 按鈕共用一支腳

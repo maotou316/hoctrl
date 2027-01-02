@@ -149,6 +149,14 @@ channel／配對模式／slave 台數任一項變化時會立即印一行，狀�
 兩者共用同一套自檢／判斷函式，行為由 GPIO 陣列決定，不需要另外分支。
 詳見 `.claude/rules/button-pin-stuck-low.md`。
 
+## 電量檢測（1.1.0，僅 C3 版）
+
+接線、換算與門檻和 hoRelay2 相同：5 倍分壓模組的 S 腳接 GPIO 1（與 RESET 按鈕共用），
+模組的 VCC／GND 接 2S 鋰電（6.0~8.4V）。開機自動偵測有沒有接模組，沒接就維持一般按鈕，
+狀態 JSON 也不帶 `battery`。模組接了但沒供電時停用第二按鈕，避免被當成長按重置。
+原理見 `.claude/rules/gpio1-adc-button-shared.md`。
+WROOM 版的 GPIO 14 屬 ADC2，WiFi 開啟時讀不到值，不支援電量。
+
 ## LED 狀態指示（Task 7）
 
 LED 用 `ledPins[]` / `ledPinCount` 陣列驅動（`setLeds()`），WROOM 只有一顆板載 LED、
@@ -239,6 +247,13 @@ ESP-NOW 初始化），並非「數百毫秒」這麼短；把長按流程本身
 未實作、WiFi 密碼打錯時 MQTT 依定義連不上、也沒有 AP 模式 Web UI。本項補上
 長按重置後，使用者配錯 WiFi 至少可以現場清除設定重新走 BLE 配網，不必拆下來
 接 USB 重燒。AP 模式 Web UI 仍未實作，留待後續評估是否需要。
+
+## 預設 WiFi（1.1.0）
+
+- 從沒設定過 WiFi 的設備開機時，先試 `secrets.h` 的 `DEFAULT_WIFI_SSID`／`DEFAULT_WIFI_PASS`
+  （最多兩次，約 30 秒）。連上就存進 NVS，之後等同一般設定。
+- 連不上就進 BLE 配網；下次開機會再試一次。
+- 長按重置或 `reset` 之後**不會**再連預設 WiFi，直接進 BLE 配網（`clearNetConfig()` 會留一個空的 `ssid` 當標記）。
 
 ## BLE 配網
 
@@ -391,6 +406,17 @@ ESP-NOW peer 用 `channel = 0`（跟隨當前實體 channel），master 的 STA 
 
 ## MQTT
 
+### 伺服器（1.1.0）
+
+連線順序：自訂伺服器（有設才試）→ `broker.hoban.tw:8883`（自架，TLS）→ mqttgo.io → broker.emqx.io → broker.hivemq.com。
+
+- 自架那台用**共用帳號** `device`，密碼放 `secrets.h`。不用每台專屬帳號，是因為專屬帳號只能收發自己的主題，
+  master 代發／代訂子設備的主題會被 broker 靜默丟棄。
+- 還沒對時、free heap 低於 60 KB 或沒有密碼時略過自架那台。
+- 連在公共 broker 時，每 10 分鐘試著切回自架；配對、群組指令、OTA 進行中不切換。
+- App 配網帶來的 `server` 若是已知的公共主機（或 broker.hoban.tw），不算自訂伺服器。
+- DNS 解析與連線分成兩段、中間補心跳，避免單次阻塞逼近 slave 的 30 秒失聯門檻。
+
 ### Topic
 
 | Topic | 方向 | 說明 |
@@ -441,7 +467,7 @@ ESP-NOW peer 用 `channel = 0`（跟隨當前實體 channel），master 的 STA 
 | `ON` | master | `pulseRelay(2000)` 點動 **master 自己**的繼電器 2 秒，並回報狀態 |
 | `OFF` | master | `setRelayPins(false)` 關閉 **master 自己**的繼電器，並回報狀態 |
 | `reset` | master | `clearNetConfig()` 清 NVS 的 **`hoban` 命名空間**（WiFi／MQTT 設定）後 `ESP.restart()`，回到 BLE 配網模式。**不清 `homaster` 命名空間**（slave 名冊與 `espch`） |
-| `FIND_BEST_SERVER` | master | 主動斷開目前 MQTT 連線，把輪詢游標歸零（`resetMqttProbe()`）後重新走 `smartConnect()`。注意：`smartConnect()` 一次只試一台，第一台連不上時會由 `loop()` 每 10 秒推進一台，不會在單次呼叫裡試完全部 |
+| `FIND_BEST_SERVER` | master | 主動斷開目前 MQTT 連線，把輪詢游標歸零（`resetMqttProbe()`），約 1 秒後由 `loop()` 從頭走 `smartConnect()`。注意：`smartConnect()` 一次只試一台，第一台連不上時會由 `loop()` 每 10 秒推進一台，不會在單次呼叫裡試完全部 |
 | `HASRELAY:ON` / `HASRELAY:OFF` | master | 設定「本機是否有接繼電器」並存 NVS，回報狀態 |
 | `ALL:ON` | master | `sendCmdToAll(HO_CMD_PULSE, 2000)` —— **廣播點動 2 秒，不是持續 ON**，語義與單台 `ON` 一致；含 master 自己的繼電器。**這就是 App「全部關門」按鈕實際送的指令** |
 | `ALL:OFF` | master | `sendCmdToAll(HO_CMD_OFF, 0)` —— 把所有繼電器**持續斷開**，含 master 自己的。**App 不送這條**（全 repo 的 `lib/`／`test/` 沒有任何一處），目前只有序列埠 `alloff` 會走到 |
@@ -715,9 +741,9 @@ slave 要在 App 眼裡是一台普通設備，語義就必須完全一致，否
 {
   "device_id": "hoban-a0b1c2d3e4f5",
   "status": "online",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "model": "hoMaster1",
-  "server": "mqttgo.io",
+  "server": "broker.hoban.tw",
   "timestamp": 123456,
   "wifi": {
     "connected": true,
@@ -734,6 +760,8 @@ slave 要在 App 眼裡是一台普通設備，語義就必須完全一致，否
     "long_range": false,
     "free_heap": 123456
   },
+  "cred": "shared",
+  "battery": { "mv": 7800, "percent": 65, "valid": true },
   "group": {
     "cmd": 2, "age_s": 2, "busy": 0,
     "n": 2, "ack": 1, "noack": 1, "gone": 0,
@@ -753,7 +781,9 @@ slave 要在 App 眼裡是一台普通設備，語義就必須完全一致，否
 | `group` | **開機以來下過至少一次群組指令**才有（`if (!groupJob.everRan) return;`）。冷開機後第一則 status 沒有這個物件 |
 | `slaves[i].grp` | 該台**在最近一次群組指令的快照裡**才有（`groupDeliveryFor()` 回 −1 就整個不帶）。指令之後才配對進來的 slave 沒有 |
 | `slaves[i].exe` | 同 `grp` 的出現條件（`groupExecutedFor()` 回 −1 就整個不帶）。`1` ＝ 有執行證明；`0` ＝ **沒有證據**，不是「已確認沒執行」。⚠ **與 `grp` 不同，它會由 1 翻回 0**（那台執行了下一道指令，或離開名冊）—— 誤紅方向，但不可假設單調 |
-| `slaves_truncated` / `slaves_shown` | 名冊台數超過執行期上限才有。**照現行常數（3584／728／11／112）算出的 `maxEntries` 是 25，而名冊上限 `HO_ESPNOW_MAX_SLAVES` 是 20，所以這兩個欄位在正常情況下永遠不會出現**。它們存在的意義是：萬一有人改小 buf 又繞過 `static_assert`，App 與序列埠都看得見，而不是靜默給出一份不完整的清單 |
+| `slaves_truncated` / `slaves_shown` | 名冊台數超過執行期上限才有。**照現行常數（3584／800／11／112）算出的 `maxEntries` 是 24，而名冊上限 `HO_ESPNOW_MAX_SLAVES` 是 20，所以這兩個欄位在正常情況下永遠不會出現**。它們存在的意義是：萬一有人改小 buf 又繞過 `static_assert`，App 與序列埠都看得見，而不是靜默給出一份不完整的清單 |
+| `cred` | 一定有。`shared`＝自架 broker 共用帳號，`public`＝公共或自訂伺服器 |
+| `battery` | 開機偵測到分壓模組才有（僅 C3 版）。`valid` 為 `false` 代表還沒量到有效讀值 |
 | `long_range` | **一定有，而且恆為 `false`** —— `longRangeEnabled` 全檔沒有任何寫入 `true` 的路徑（Long Range 在 Phase 5 才做） |
 
 `group` 摘要每個欄位的語義。**`ack`／`noack`／`gone` 嚴格限定在「送達」；
@@ -897,7 +927,7 @@ Phase 2a 的 `mqttCallback()` 是把 topic 與自己的 control topic 做完整�
 最多 20 次 6 bytes 的 `memcmp` ＝ 微秒級，而且只在收到 MQTT 訊息時才跑。
 
 **逐台訂閱，不用萬用字元 `hoban/+/control`。**
-預設清單裡有兩台是公用 broker（emqx.io、hivemq.com），
+預設清單裡有三台是公用 broker（mqttgo.io、emqx.io、hivemq.com），
 `hoban/+/control` 會收到全世界所有 hoban 設備的控制訊息 —— 雖然
 `findSlave()` 會全部過濾掉，但流量與被動接收他人指令的風險完全不必要。
 
@@ -1072,7 +1102,9 @@ PubSubClient **一條連線只有一個 will（遺囑）名額**，已經給了 
 見文件開頭「角色」一節的警告框。`docs/phase2b-regression-checklist.md`
 的每一項都還沒有人跑過。
 
-### 1. WROOM flash 用量偏緊（83.60%）
+### 1. WROOM flash 用量偏緊（1.1.0 為 91.5%）
+
+**1.1.0 實測 1,859,647 / 2,031,616 bytes（91.5%），餘裕約 168KB；C3 版 1,549,341 bytes（76.3%）。** 以下是 Phase 2b 當時的紀錄。
 
 Phase 2b 收尾實測 **1,698,515 / 2,031,616 bytes（app0 分區，83.60%）**，
 餘裕約 325KB。**注意 `arduino-cli` 印的百分比（10%）分母是 16MB 的預設值，
@@ -1123,7 +1155,7 @@ Phase 2a 的狀態最壞 317 bytes，對 `char buf[512]` 只剩約 195 bytes 餘
 | 層 | 位置 | 擋什麼 |
 |---|---|---|
 | **1. 編譯期 `static_assert`** | 常數宣告區 | 有人把 `STATUS_BUF_SIZE` 改小、或把 `STATUS_BASE_MAX_BYTES` 改大到放不下 20 台 → **編譯直接失敗**，而不是上線後才靜默截斷 |
-| **2. 執行期上限 ＋ `slaves_truncated` 標記** | `appendSlavesArray()` | 名冊台數超過 `maxEntries` 時只放前 N 台，並在 JSON 帶 `slaves_truncated`／`slaves_shown`、序列埠印 `⚠ [MQTT] slaves 陣列被截斷：…`。**照現行常數這條路永遠走不到**（`maxEntries` 25 > 名冊上限 20），留著是為了「萬一走到，看得見」 |
+| **2. 執行期上限 ＋ `slaves_truncated` 標記** | `appendSlavesArray()` | 名冊台數超過 `maxEntries` 時只放前 N 台，並在 JSON 帶 `slaves_truncated`／`slaves_shown`、序列埠印 `⚠ [MQTT] slaves 陣列被截斷：…`。**照現行常數這條路永遠走不到**（`maxEntries` 24 > 名冊上限 20），留著是為了「萬一走到，看得見」 |
 | **3. 發布出口先量再發** | `publishJsonDoc()` | `measureJson()` 量出實際需求，放不下 `statusBuf` 或放不下 mqtt buffer 就**整包不發**並印出實際需求。加上序列化後的 `n >= sizeof(statusBuf) - 1` 兜底。**寧可不發，也絕不發半截 JSON** |
 
 **第 3 層是物理保證，不是紀律**：全檔只有**一處** `mqttClient.publish(`，
@@ -1134,7 +1166,7 @@ Phase 2a 的狀態最壞 317 bytes，對 `char buf[512]` 只剩約 195 bytes 餘
 ```
 (STATUS_BUF_SIZE - 1 - STATUS_BASE_MAX_BYTES - SLAVES_KEY_OVERHEAD)
     / SLAVE_ENTRY_MAX_BYTES  >=  HO_ESPNOW_MAX_SLAVES
-(3584 - 1 - 728 - 11) / 112 = 2844 / 112 = 25  >=  20   ✔
+(3584 - 1 - 800 - 11) / 112 = 2772 / 112 = 24  >=  20   ✔
 ```
 
 > **這一節在 Phase 4 Task 1 曾經整節過期一次，值得記下來。**
@@ -1148,7 +1180,7 @@ Phase 2a 的狀態最壞 317 bytes，對 `char buf[512]` 只剩約 195 bytes 餘
 |---|---|---|
 | `STATUS_BUF_SIZE` | 3584 | 序列化用的共用緩衝區，放 `.bss` 不放堆疊（loopTask 只有 8192）。Phase 4 Task 1 由 3072 放大 |
 | `-1` | | `serializeJson()` 的字串結尾安全邊界 |
-| `STATUS_BASE_MAX_BYTES` | 728 | **分項相加**：`WITHOUT_GROUP_OTA` 480 ＋ `GROUP` 120（實算 112）＋ `OTA` 128（**預留，Task 5 才會真的發出**）。拆成具名常數是 plan 決定 4.2 的要求 —— 舊寫法的 640 是一個魔術數字，被吃光也不會有人發現 |
+| `STATUS_BASE_MAX_BYTES` | 800 | **分項相加**：`WITHOUT_GROUP_OTA` 480 ＋ `GROUP` 120（實算 112）＋ `OTA` 128 ＋ `CRED_BATTERY` 72（1.1.0，實算 67）。拆成具名常數是 plan 決定 4.2 的要求 —— 舊寫法的 640 是一個魔術數字，被吃光也不會有人發現 |
 | `SLAVES_KEY_OVERHEAD` | 11 | `"slaves":[]` 剛好的字元數 |
 | `SLAVE_ENTRY_MAX_BYTES` | 112 | 單筆條目的悲觀上界（逐字元實算最壞 **105**，含 Task 5 的 `"grp"` 與 Phase 4 的 `"exe"`） |
 | `MQTT_BUFFER_SIZE` | 3840 | 3584 + 固定標頭 5 + 長度欄位 2 + topic 31 = 3622，取 3840 留餘裕。**它有兩個合法值** —— 本次開機沒嘗試過 MQTT 連線時 `setBufferSize()` 根本沒被呼叫，會停在 `MQTT_MAX_PACKET_SIZE` ＝ **256** |
@@ -1162,15 +1194,15 @@ Task 5 加 `"grp"` 時就是這樣把 96 撐到 97 的。新增欄位時必須**
 同一個 commit 還把 `group` 物件寫成「94，取 96」卻**漏算了 `busy`**（實際 102）——
 `static_assert` 同樣抓不到，因為它只比對常數本身。
 
-**現行餘裕**：20 台的悲觀值 728+11+20×112 = 2979，對 `statusBuf[3584]` 餘裕 604；
-25 台（執行期極限）3539，餘裕只剩 44；26 台就編不過。
+**現行餘裕**：20 台的悲觀值 800+11+20×112 = 3051，對 `statusBuf[3584]` 餘裕 532；
+24 台（執行期極限）3499，餘裕只剩 84；25 台就編不過。
 
 #### 實測數字（Phase 2b 唯一真正跑過硬體的一項）
 
 序列埠 `fakeslaves 20` ＋ `jsonsize`，實測 **2100 bytes**（那是 Phase 2b 的韌體，
 沒有 `"exe"` 欄位、`statusBuf` 還是 3072），對 3072 餘裕 971。
 但這是**樂觀值**：那台測試板 SSID 短、沒設自訂 MQTT 伺服器，基礎欄位只吃了
-310 bytes，遠低於 728 的預算。**要用來判斷安全與否的是上面那組悲觀值，不是 2100。**
+310 bytes，遠低於 800 的預算。**要用來判斷安全與否的是上面那組悲觀值，不是 2100。**
 **而且那個 2100 是舊韌體的數字，Phase 4 Task 1 之後尚未重測。**
 
 #### 若日後要放寬 20 台上限
@@ -1200,6 +1232,9 @@ Task，同時動 master + slave + 共用 library 三個編譯目標，而 Phase 
   的關聯方式情境 2）。回歸清單一律把它列為**觀察項，不是失敗判定**。
 
 ## 編譯與燒錄
+
+編譯前把 `secrets.h.example` 複製成 `secrets.h` 填入真值（不進版控）。沒有它也編得過，
+只是略過自架 broker、也沒有預設 WiFi。含真值的 `.bin` 不可放到公開網址。
 
 ```powershell
 .\flash.ps1 -Model master              # WROOM 版，只編譯
