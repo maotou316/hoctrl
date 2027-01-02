@@ -250,7 +250,6 @@ struct MqttServerConfig {
 // 與 App multi_mqtt_service.dart 一致；broker.hoban.tw 2026-09-19 移除（帳密佔位符）
 const MqttServerConfig DEFAULT_SERVERS[] = {
   {"mqttgo.io",               1883, NULL,         NULL},
-  {"mqtt.eclipseprojects.io", 1883, NULL,         NULL},
   {"broker.emqx.io",          1883, NULL,         NULL},
   {"broker.hivemq.com",       1883, NULL,         NULL},
 };
@@ -4927,7 +4926,7 @@ bool parseControlTopic(const char* topic, uint8_t outMac[6]) {
 }
 
 // 逐台訂閱，不用萬用字元 hoban/+/control。
-// 理由：那些 broker 是公用的（emqx.io、hivemq.com、eclipseprojects.io），
+// 理由：那些 broker 是公用的（emqx.io、hivemq.com），
 // hoban/+/control 會收到全世界所有 hoban 設備的控制訊息 —— 我們雖然會過濾掉，
 // 但流量與被動接收他人指令的風險完全不必要。
 //
