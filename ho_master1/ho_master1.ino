@@ -1010,7 +1010,7 @@ class MyCallbacks : public BLECharacteristicCallbacks {
     if (!buffer) return;
     memcpy(buffer, data, len);
     buffer[len] = '\0';
-    Serial.printf("[BLE] 收到設定：%s\n", buffer);
+    Serial.printf("[BLE] 收到設定（%u bytes）\n", (unsigned)len);   // 內容含 WiFi 與 MQTT 密碼，不可印
 
     // 記憶體釋放只能有一條路徑：ho_relay2 的 onWrite 在成功分支呼叫 free(buffer) 後
     // 又在函式結尾再呼叫一次，靠 ESP.restart() 沒真的執行到才沒炸。這裡改成
