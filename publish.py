@@ -198,7 +198,7 @@ def check_no_public_secret(project_dir):
     # 只去 // 與 /* */；字串裡剛好有 // 會被截掉 → 對不上空字串的樣式 → 照樣當成有值（fail-closed）
     text = re.sub(r'/\*.*?\*/', '', text, flags=re.DOTALL)
     text = re.sub(r'//[^\n]*', '', text)
-    for name in ('HOBAN_MQTT_SECRET', 'HOBAN_MQTT_SHARED_PASS'):
+    for name in ('HOBAN_MQTT_SECRET', 'HOBAN_MQTT_SHARED_PASS', 'DEFAULT_WIFI_PASS'):
         if name not in text:
             continue
         # fail-closed：看得懂而且確定是空字串才放行，看不懂的寫法一律當成有值。

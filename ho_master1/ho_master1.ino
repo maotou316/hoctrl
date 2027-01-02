@@ -380,7 +380,7 @@ PubSubClient mqttClient(espClient);
 //  Phase 4 的 "exe" → 640／112 → 21；本次把 ota 的 128 誠實列進預算並放大 buf → 25）。
 //   - 規格上限 20 台的悲觀值：800+11+20×112 = 3051，對 statusBuf[3584] 餘裕 532
 //   - 24 台（極限）：800+11+24×112 = 3499，餘裕只剩 84
-//   - 26 台：3651 > 3583，static_assert 會直接編譯失敗
+//   - 25 台：3611 > 3583，static_assert 會直接編譯失敗
 //
 // **日後若在 SlaveEntry／appendSlavesArray() 新增欄位，務必重新實算這個上界並
 // 更新這個常數**——static_assert 比較的只是這個常數本身，常數沒跟著新欄位變大，
@@ -489,8 +489,8 @@ const size_t SLAVES_KEY_OVERHEAD = 11;
 // 餘裕歸零代表「下一個欄位、甚至下一次重算發現少估了幾個 byte」就會編不過或截斷，
 // 而在這個檔案的歷史上，少估幾個 byte 已經發生過兩次（Task 5 的 96→97、
 // 以及同一個 commit 漏算 busy）。**靠壓縮餘裕過關正是靜默截斷缺陷回來的路徑。**
-// 3072 → 3584（+512）之後 (3584-1-800-11)/112 = 2772/112 = 24，餘裕回到 4 台，
-// 與 plan 決定 4.2 原本預期的「餘裕 5 台」一致。
+// 3072 → 3584（+512）之後 (3584-1-800-11)/112 = 2772/112 = 24，餘裕回到 4 台
+//（plan 決定 4.2 預期 5 台，1.1.0 加入 cred／battery 後少 1 台）。
 //
 // 代價：statusBuf 是 .bss，+512 bytes；MQTT buffer 是 heap，+512 bytes。
 // master 的 RAM 用量約 20%，這點增量不影響任何既有邊界。
@@ -1310,7 +1310,14 @@ bool batterySenseAvailable = false;      // 開機自動偵測有沒有接分壓
 int lastBatteryMilliVolts = 0;           // 0 代表還沒量到
 int lastBatteryPercent = -1;             // -1 代表未知
 #if HAS_BATTERY_SENSE
-const float BATTERY_SCALE = 5.0f;        // 模組原廠 5 倍分壓
+#define BATTERY_HAS_PULLUP 0                      // 焊了 100kΩ 上拉就改成 1
+#if BATTERY_HAS_PULLUP
+const float BATTERY_SCALE = 5.3f;                 // Vbat = (Vadc - offset) * scale
+const int BATTERY_OFFSET_MV = 187;                // 100k 上拉造成的固定抬升
+#else
+const float BATTERY_SCALE = 5.0f;                 // 模組原廠分壓比
+const int BATTERY_OFFSET_MV = 0;
+#endif
 const int BATTERY_BUTTON_MV = 500;       // 低於此值 → 疑似按鈕，要再開上拉確認
 const int BATTERY_SHORT_MV = 250;        // 開上拉後仍低於此值 → 真的被按鈕短路到地
 const int BATTERY_OPEN_MV = 2500;        // 高於此值 → 模組脫落／量測異常
@@ -1353,7 +1360,7 @@ int batteryPercentFromMilliVolts(int mv) {
 void storeBatteryReading(int senseMv) {
   lastBatteryReadTime = millis();
   if (senseMv < BATTERY_BUTTON_MV || senseMv > BATTERY_OPEN_MV) return;
-  lastBatteryMilliVolts = (int)(senseMv * BATTERY_SCALE);
+  lastBatteryMilliVolts = (int)((senseMv - BATTERY_OFFSET_MV) * BATTERY_SCALE);
   lastBatteryPercent = batteryPercentFromMilliVolts(lastBatteryMilliVolts);
 }
 
@@ -1407,7 +1414,14 @@ bool secondButtonDown() {
     delay(5);
     int pullupMv = analogReadMilliVolts(secondButton);
     gpio_pullup_dis((gpio_num_t)secondButton);
-    return pullupMv < BATTERY_SHORT_MV;
+    if (pullupMv < BATTERY_SHORT_MV) return true;
+    static unsigned long lastNotButtonWarn = 0;     // loop 每圈都會走到，限頻印
+    if (lastNotButtonWarn == 0 || millis() - lastNotButtonWarn > 60000) {
+      lastNotButtonWarn = millis();
+      Serial.printf("⚠ [電量] GPIO %d 被拉低但不是按鈕（開上拉後 %d mV，電池斷開？），不觸發重置\n",
+                    secondButton, pullupMv);
+    }
+    return false;
   }
 #endif
   return digitalRead(secondButton) == LOW;
@@ -2588,7 +2602,7 @@ void formatSlaveVersion(int idx, char* out, size_t outSize) {
 // （STATUS_BUF_SIZE=3584／STATUS_BASE_MAX_BYTES=800／SLAVES_KEY_OVERHEAD=11／
 // SLAVE_ENTRY_MAX_BYTES=112）算出 maxEntries = (3584-1-800-11)/112 = 24
 // （沿革見 SLAVE_ENTRY_MAX_BYTES 宣告處）。
-// 25 ≥ HO_ESPNOW_MAX_SLAVES = 20，這條截斷路徑永遠走不到，
+// 24 ≥ HO_ESPNOW_MAX_SLAVES = 20，這條截斷路徑永遠走不到，
 // 且已有 static_assert 在編譯期擋住「有人把 statusBuf 改小」。
 // 保留執行期截斷的意義是：萬一真的走到，App 看得到 slaves_truncated、
 // 序列埠也會告警，而不是靜默給出一份不完整的清單。
@@ -5204,8 +5218,8 @@ void subscribeAllControlTopics() {
 // 關於「在 mqttClient.loop() 的 callback 裡呼叫 subscribe() 是否會踩壞
 // PubSubClient 的收包 buffer」（Task 4 review 已查證，結論是**不會**，
 // 記在這裡免得未來又有人重新擔心一次）：
-//   - FIND_BEST_SERVER 這條路徑會在 mqttCallback() 內一路走到 quickConnect*()，
-//     而 topic／payload 指標是直接指進 PubSubClient 的 this->buffer 的。
+//   - 1.1.0 起 FIND_BEST_SERVER 在 callback 內只斷線，重連交給 loop()；以下針對日後又在 callback 內訂閱的情況。
+//     topic／payload 指標是直接指進 PubSubClient 的 this->buffer 的。
 //   - 但 PubSubClient::subscribe(topic) 預設 QoS 0（PubSubClient.cpp:605-607），
 //     所以 PubSubClient::loop() 裡的 PUBACK 分支（:402-413）根本走不到；
 //   - 就算走到，msgId 是在 :403、**呼叫 callback 之前**就存進區域變數的，
@@ -5279,6 +5293,11 @@ bool resolveHost(const char* host) {
   maintainEspNow();
   bool res = WiFi.hostByName(host, ip) == 1;
   maintainEspNow();
+  // 後面還有一段長阻塞，心跳是沒有 ACK 的廣播，只發一則剛好掉包的話 slave 會失聯放開繼電器
+  for (int i = 1; i < HEARTBEAT_BURST_COUNT; i++) {
+    delay(HEARTBEAT_BURST_GAP);
+    sendHeartbeat();
+  }
   if (!res) Serial.printf("[MQTT] %s DNS 解析失敗\n", host);
   return res;
 }
@@ -5470,8 +5489,9 @@ void smartConnect() {
 
 // 連在公共 broker 時，每 10 分鐘（以及剛對時完成時）試著回自架 broker。
 // 先用 TCP 探測，通了才斷線；之後由 loop() 的重連流程從自架那台開始連。
-// 配對、群組指令、OTA 進行中不換台，避免打斷。
+// 配對、點動、群組指令、OTA 進行中不換台，避免打斷（點動靠 loop() 放開，阻塞會把它拖長）。
 // 擋不住什麼：TCP 通了但 TLS 或帳號失敗時，會多離線一輪（約 10~20 秒）再回公共 broker。
+// 子設備在舊 broker 上的 retained online 也不清：補發離線會讓後端誤判子設備斷線。
 void maybeReturnToSelfHosted() {
   static unsigned long lastTryAt = 0;
   static bool triedSinceTimeReady = false;
@@ -5480,7 +5500,7 @@ void maybeReturnToSelfHosted() {
     triedSinceTimeReady = true;
     return;
   }
-  if (pairingMode || groupCmdActive() || otaSessionBusy() || !selfHostedEligible()) return;
+  if (pairingMode || pulseActive || groupCmdActive() || otaSessionBusy() || !selfHostedEligible()) return;
   if (triedSinceTimeReady && millis() - lastTryAt < SELFHOST_RETURN_PROBE_MS) return;
   triedSinceTimeReady = true;
 

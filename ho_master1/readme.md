@@ -413,7 +413,10 @@ ESP-NOW peer 用 `channel = 0`（跟隨當前實體 channel），master 的 STA 
 - 自架那台用**共用帳號** `device`，密碼放 `secrets.h`。不用每台專屬帳號，是因為專屬帳號只能收發自己的主題，
   master 代發／代訂子設備的主題會被 broker 靜默丟棄。
 - 還沒對時、free heap 低於 60 KB 或沒有密碼時略過自架那台。
-- 連在公共 broker 時，每 10 分鐘試著切回自架；配對、群組指令、OTA 進行中不切換。
+- 連在公共 broker 時，每 10 分鐘試著切回自架；配對、點動、群組指令、OTA 進行中不切換。
+- 切回自架後，子設備在公共 broker 上仍留著舊的 retained `online`，只看公共 broker 的工具要以時間判斷新舊。
+- 🟡 **燒到現場前先確認齁控 App 已支援**：App 只直連公共 broker，自架要由後端轉送，而 1.8.33 以前只替 hoRelay2 轉送。
+  主控連上自架後，這些版本看不到也控制不了主控和所有子設備。
 - App 配網帶來的 `server` 若是已知的公共主機（或 broker.hoban.tw），不算自訂伺服器。
 - DNS 解析與連線分成兩段、中間補心跳，避免單次阻塞逼近 slave 的 30 秒失聯門檻。
 
@@ -1158,8 +1161,8 @@ Phase 2a 的狀態最壞 317 bytes，對 `char buf[512]` 只剩約 195 bytes 餘
 | **2. 執行期上限 ＋ `slaves_truncated` 標記** | `appendSlavesArray()` | 名冊台數超過 `maxEntries` 時只放前 N 台，並在 JSON 帶 `slaves_truncated`／`slaves_shown`、序列埠印 `⚠ [MQTT] slaves 陣列被截斷：…`。**照現行常數這條路永遠走不到**（`maxEntries` 24 > 名冊上限 20），留著是為了「萬一走到，看得見」 |
 | **3. 發布出口先量再發** | `publishJsonDoc()` | `measureJson()` 量出實際需求，放不下 `statusBuf` 或放不下 mqtt buffer 就**整包不發**並印出實際需求。加上序列化後的 `n >= sizeof(statusBuf) - 1` 兜底。**寧可不發，也絕不發半截 JSON** |
 
-**第 3 層是物理保證，不是紀律**：全檔只有**一處** `mqttClient.publish(`，
-就在 `publishJsonDoc()` 內部，三層檢查都在它之前 `return`。
+**第 3 層是物理保證，不是紀律**：帶名冊的狀態只從 `publishJsonDoc()` 裡的 `mqttClient.publish(` 送出，
+三層檢查都在它之前 `return`。另一處在 `maybeReturnToSelfHosted()`，只送 192 bytes 內的離線訊息。
 
 #### `static_assert` 的算式與現行數字
 
