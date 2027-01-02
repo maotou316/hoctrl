@@ -413,8 +413,8 @@ ESP-NOW peer 用 `channel = 0`（跟隨當前實體 channel），master 的 STA 
 
 - **topic 用的是 slave 自己的 MAC，不是 master 的**，所以 App 眼裡它就是一台獨立設備。
 - 代發的 payload 多一個 `via` 欄位指回 master（一般設備沒有這個欄位）。
-- **代訂閱不用萬用字元 `hoban/+/control`**：預設清單裡有三台公用 broker
-  （emqx.io、hivemq.com、eclipseprojects.io），萬用字元會收到全世界所有 hoban 設備的
+- **代訂閱不用萬用字元 `hoban/+/control`**：預設清單裡有公用 broker
+  （emqx.io、hivemq.com），萬用字元會收到全世界所有 hoban 設備的
   控制訊息。逐台訂閱。
 - 訂閱是**游標式、每輪 `loop()` 最多一格**（`controlSubscribeScheduler()`），
   不是一口氣訂完 21 條（理由見「代訂閱與指令轉發」）。
@@ -897,7 +897,7 @@ Phase 2a 的 `mqttCallback()` 是把 topic 與自己的 control topic 做完整�
 最多 20 次 6 bytes 的 `memcmp` ＝ 微秒級，而且只在收到 MQTT 訊息時才跑。
 
 **逐台訂閱，不用萬用字元 `hoban/+/control`。**
-預設清單裡有三台是公用 broker（emqx.io、hivemq.com、eclipseprojects.io），
+預設清單裡有兩台是公用 broker（emqx.io、hivemq.com），
 `hoban/+/control` 會收到全世界所有 hoban 設備的控制訊息 —— 雖然
 `findSlave()` 會全部過濾掉，但流量與被動接收他人指令的風險完全不必要。
 

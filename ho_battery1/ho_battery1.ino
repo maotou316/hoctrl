@@ -56,7 +56,6 @@ struct MqttServerConfig {
 // 與 hoRelay2 的 DEFAULT_SERVERS 同一份清單（皆無帳密）
 const MqttServerConfig DEFAULT_SERVERS[] = {
   {"mqttgo.io",               1883},
-  {"mqtt.eclipseprojects.io", 1883},
   {"broker.emqx.io",          1883},
   {"broker.hivemq.com",       1883},
 };
