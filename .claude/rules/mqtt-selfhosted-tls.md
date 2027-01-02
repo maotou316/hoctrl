@@ -3,6 +3,7 @@ paths:
   - ho_relay2/ho_relay2.ino
   - ho_relay2/secrets.h.example
   - publish.py
+  - ho_master1/ho_master1.ino
 ---
 
 # hoRelay2 自架 broker（broker.hoban.tw，TLS＋每台專屬帳密）
@@ -18,7 +19,7 @@ paths:
 - **`/cfw/` 也不是祕密**：不設 token、網址格式固定（`/cfw/<型號>/<型號>_v<版號>.bin`），`update:` 指令的網址
   又會經過公共 broker 明文傳送。後端已接受這個風險（`holucam_backend/.claude/rules/mqtt-device-account.md`：
   秘密值外流就換新值、發新版）。它擋的是「被 GitHub 搜尋、列出」，不是「拿不到」。
-- `check_no_public_secret()` **擋不住什麼**：只看 `secrets.h` 這個檔名與兩個巨集；
+- `check_no_public_secret()` **擋不住什麼**：只看 `secrets.h` 這個檔名與三個巨集（含 `DEFAULT_WIFI_PASS`）；
   把秘密值寫死在 `.ino` 或改用別的檔名都擋不住。看不懂的寫法一律當成有值（fail-closed）。
 
 ## ACL：沒有權限的發佈不會回錯誤
@@ -64,3 +65,11 @@ App（hoctrl `add_device_page.dart`）配對時一律送 `server`（預設 `mqtt
 - 回到自架的探測只驗 TCP 8883 通不通，TLS 或帳號失敗時會多掉線一輪（約 10～30 秒）
 - 連在自架共用帳號時每 10 分鐘斷線重試專屬帳號，被退役的設備會一直這樣短暫重連
 - 自訂伺服器 port 8883 只信任 ISRG Root X1，其他 CA 的憑證會握手失敗後往下試預設清單
+
+## hoMaster1（1.1.0 起）只用共用帳號
+
+- master 要代發 `hoban/<slaveId>/status`、代訂 `hoban/<slaveId>/control`。專屬帳號的 ACL 只放行自己的主題，
+  代發會被 broker 靜默丟棄，所以一律用共用帳號 `device`，不要改成專屬帳號。
+- slave 30 秒沒收到心跳就放開繼電器，所以 master 的逾時比 hoRelay2 短，而且 DNS 要先單獨解析、補一次心跳再連線。
+- `NetworkClientSecure` 的 `setConnectionTimeout()` 同時決定之後 `write()` 卡住多久，不設就是 30 秒。
+- 不要在 `mqttCallback()` 裡直接做 TLS 連線（loopTask 堆疊只有 8 KB），斷線後交給 `loop()` 重連。

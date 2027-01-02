@@ -25,6 +25,25 @@
 #include <MD5Builder.h>
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
+#include <time.h>
+#include <driver/gpio.h>
+
+// ── 不進版控的設定 ──
+// repo 是公開的：自架 broker 的共用密碼與預設 WiFi 放 secrets.h（格式見 secrets.h.example）。
+// 沒有這個檔案照樣編得過：略過自架 broker、沒有預設 WiFi，行為等同 1.0.0。
+// 含真值編出來的 .bin 不可放到公開網址。
+#if __has_include("secrets.h")
+#include "secrets.h"
+#endif
+#ifndef HOBAN_MQTT_SHARED_PASS
+#define HOBAN_MQTT_SHARED_PASS ""
+#endif
+#ifndef DEFAULT_WIFI_SSID
+#define DEFAULT_WIFI_SSID ""
+#endif
+#ifndef DEFAULT_WIFI_PASS
+#define DEFAULT_WIFI_PASS ""
+#endif
 
 // ── ArduinoJson 版本注意事項 ──
 // 本專案安裝的是 ArduinoJson 7.4.3。這個版本的 StaticJsonDocument<N> 只是
@@ -35,7 +54,7 @@
 // 因此全檔改用 JsonDocument，容量控制一律交給 publishJsonDoc() 的 measureJson() 實測。
 // CLAUDE.md 記載的「用 StaticJsonDocument 避免記憶體碎片」在 7.x 已不成立。
 
-const char* firmwareVersion = "1.0.0";
+const char* firmwareVersion = "1.1.0";
 const char* deviceModel = "hoMaster1";
 
 // ── GPIO（用條件編譯讓同一份 sketch 同時支援 ESP32 WROOM 與 ESP32-C3）──
@@ -48,6 +67,7 @@ const char* deviceModel = "hoMaster1";
 // ESP32-C3 版：GPIO 對齊 ho_slave1.ino（同一塊硬體），沿用其命名習慣
 const int bootButton = 9;
 const int secondButton = 1;    // C3 版對應的是實體 RESET 按鈕，非備用腳
+#define HAS_BATTERY_SENSE 1    // GPIO 1 兼作電池分壓量測（與 hoRelay2 同一套接線）
 const int ledPins[] = { 3, 0 };  // 板載 LED(3) ＋ 面板 LED(0)，兩顆需同步驅動
 // C3 的 GPIO 4/7 是 JTAG 腳（MTMS/MTDO），reset 後由 ROM 配置、不保證低電位，
 // 上電到第一行使用者程式之間的空窗韌體管不到，會繼承跟 ho_relay2 一樣的
@@ -65,6 +85,9 @@ const int relayPins[] = { 13 };
 #endif
 const int ledPinCount = sizeof(ledPins) / sizeof(ledPins[0]);
 const int relayPinCount = sizeof(relayPins) / sizeof(relayPins[0]);
+#ifndef HAS_BATTERY_SENSE
+#define HAS_BATTERY_SENSE 0    // WROOM 版 GPIO 14 屬 ADC2，WiFi 開啟時讀不到，不支援電量
+#endif
 
 // ── 全域狀態 ──
 bool relayState = false;
@@ -215,6 +238,7 @@ char mqttUsername[33] = "";
 char mqttPassword[65] = "";
 int  mqttPort = 1883;
 bool useCustomServer = false;
+bool usingDefaultWifi = false; // 目前用的是還沒存進 NVS 的預設 WiFi
 bool hasRelay = false;        // master 硬體有沒有接繼電器（韌體無法自動偵測）
 
 Preferences netPrefs;         // 與 Phase 1 名冊用的 prefs 分開，避免鍵名衝突
@@ -240,20 +264,58 @@ bool haveLastApBssid = false;
 uint8_t savedApChannel = 0;   // NVS 裡目前的值，用來避免沒變也重複寫入磨損 flash
 
 // ── MQTT 多伺服器設定 ──
+const char ISRG_ROOT_X1_PEM[] PROGMEM = R"PEM(-----BEGIN CERTIFICATE-----
+MIIFazCCA1OgAwIBAgIRAIIQz7DSQONZRGPgu2OCiwAwDQYJKoZIhvcNAQELBQAw
+TzELMAkGA1UEBhMCVVMxKTAnBgNVBAoTIEludGVybmV0IFNlY3VyaXR5IFJlc2Vh
+cmNoIEdyb3VwMRUwEwYDVQQDEwxJU1JHIFJvb3QgWDEwHhcNMTUwNjA0MTEwNDM4
+WhcNMzUwNjA0MTEwNDM4WjBPMQswCQYDVQQGEwJVUzEpMCcGA1UEChMgSW50ZXJu
+ZXQgU2VjdXJpdHkgUmVzZWFyY2ggR3JvdXAxFTATBgNVBAMTDElTUkcgUm9vdCBY
+MTCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBAK3oJHP0FDfzm54rVygc
+h77ct984kIxuPOZXoHj3dcKi/vVqbvYATyjb3miGbESTtrFj/RQSa78f0uoxmyF+
+0TM8ukj13Xnfs7j/EvEhmkvBioZxaUpmZmyPfjxwv60pIgbz5MDmgK7iS4+3mX6U
+A5/TR5d8mUgjU+g4rk8Kb4Mu0UlXjIB0ttov0DiNewNwIRt18jA8+o+u3dpjq+sW
+T8KOEUt+zwvo/7V3LvSye0rgTBIlDHCNAymg4VMk7BPZ7hm/ELNKjD+Jo2FR3qyH
+B5T0Y3HsLuJvW5iB4YlcNHlsdu87kGJ55tukmi8mxdAQ4Q7e2RCOFvu396j3x+UC
+B5iPNgiV5+I3lg02dZ77DnKxHZu8A/lJBdiB3QW0KtZB6awBdpUKD9jf1b0SHzUv
+KBds0pjBqAlkd25HN7rOrFleaJ1/ctaJxQZBKT5ZPt0m9STJEadao0xAH0ahmbWn
+OlFuhjuefXKnEgV4We0+UXgVCwOPjdAvBbI+e0ocS3MFEvzG6uBQE3xDk3SzynTn
+jh8BCNAw1FtxNrQHusEwMFxIt4I7mKZ9YIqioymCzLq9gwQbooMDQaHWBfEbwrbw
+qHyGO0aoSCqI3Haadr8faqU9GY/rOPNk3sgrDQoo//fb4hVC1CLQJ13hef4Y53CI
+rU7m2Ys6xt0nUW7/vGT1M0NPAgMBAAGjQjBAMA4GA1UdDwEB/wQEAwIBBjAPBgNV
+HRMBAf8EBTADAQH/MB0GA1UdDgQWBBR5tFnme7bl5AFzgAiIyBpY9umbbjANBgkq
+hkiG9w0BAQsFAAOCAgEAVR9YqbyyqFDQDLHYGmkgJykIrGF1XIpu+ILlaS/V9lZL
+ubhzEFnTIZd+50xx+7LSYK05qAvqFyFWhfFQDlnrzuBZ6brJFe+GnY+EgPbk6ZGQ
+3BebYhtF8GaV0nxvwuo77x/Py9auJ/GpsMiu/X1+mvoiBOv/2X/qkSsisRcOj/KK
+NFtY2PwByVS5uCbMiogziUwthDyC3+6WVwW6LLv3xLfHTjuCvjHIInNzktHCgKQ5
+ORAzI4JMPJ+GslWYHb4phowim57iaztXOoJwTdwJx4nLCgdNbOhdjsnvzqvHu7Ur
+TkXWStAmzOVyyghqpZXjFaH3pO3JLF+l+/+sKAIuvtd7u+Nxe5AW0wdeRlN8NwdC
+jNPElpzVmbUq4JUagEiuTDkHzsxHpFKVK7q4+63SM1N95R1NbdWhscdCb+ZAJzVc
+oyi3B43njTOQ5yOf+1CceWxG1bQVs5ZufpsMljq4Ui0/1lvh+wjChP4kqKOJ2qxq
+4RgqsahDYVvTH9w7jXbyLeiNdd8XM2w9U/t7y0Ff/9yi0GE44Za4rF2LN9d11TPA
+mRGunUHBcnWEvgJBQl9nJEiU0Zsnvgc/ubhPgXRR4Xq37Z0j4r7g1SgEEzwxA57d
+emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
+-----END CERTIFICATE-----
+)PEM";
+
 struct MqttServerConfig {
   const char* server;
   int port;
   const char* username;
   const char* password;
+  bool selfHosted;   // 自架 broker：走 TLS，需要先對時
 };
 
-// 與 App multi_mqtt_service.dart 一致；broker.hoban.tw 2026-09-19 移除（帳密佔位符）
+// 自架 broker 固定排第一。用共用帳號 device 而不是每台專屬帳號：專屬帳號的 ACL 只准
+// 收發自己的主題，master 還要代發／代訂子設備的主題，用專屬帳號會被 broker 靜默丟棄。
 const MqttServerConfig DEFAULT_SERVERS[] = {
-  {"mqttgo.io",               1883, NULL,         NULL},
-  {"broker.emqx.io",          1883, NULL,         NULL},
-  {"broker.hivemq.com",       1883, NULL,         NULL},
+  {"broker.hoban.tw",         8883, "device",     HOBAN_MQTT_SHARED_PASS, true},
+  {"mqttgo.io",               1883, NULL,         NULL,                   false},
+  {"broker.emqx.io",          1883, NULL,         NULL,                   false},
+  {"broker.hivemq.com",       1883, NULL,         NULL,                   false},
 };
 const int DEFAULT_SERVER_COUNT = sizeof(DEFAULT_SERVERS) / sizeof(DEFAULT_SERVERS[0]);
+const uint32_t TLS_MIN_FREE_HEAP = 60000;   // TLS 握手約佔 40~50 KB，低於此值不試
+const unsigned long SELFHOST_RETURN_PROBE_MS = 10UL * 60UL * 1000UL;  // 連在公共 broker 時多久試一次回自架
 int currentServerIndex = 0;
 
 // 目前連上的是自訂伺服器還是 DEFAULT_SERVERS[currentServerIndex]。
@@ -269,7 +331,12 @@ const char* currentServerName() {
   return "";
 }
 
+bool onSelfHosted() {
+  return !usingCustomServer && DEFAULT_SERVERS[currentServerIndex].selfHosted;
+}
+
 WiFiClient espClient;
+WiFiClientSecure tlsClient;
 PubSubClient mqttClient(espClient);
 
 // ── 狀態 JSON 的容量預算 ──
@@ -306,14 +373,14 @@ PubSubClient mqttClient(espClient);
 // 常數乘上 HO_ESPNOW_MAX_SLAVES 算出的悲觀上界。
 //
 // **Phase 4 Task 1 更新（"exe" 欄位 ＋ ota 預算 ＋ 放大 buf）：**
-// 現行常數是 STATUS_BUF_SIZE=3584、STATUS_BASE_MAX_BYTES=728（480+120+128）、
+// 現行常數是 STATUS_BUF_SIZE=3584、STATUS_BASE_MAX_BYTES=800（480+120+128+72）、
 // SLAVE_ENTRY_MAX_BYTES=112，
-// 執行期上限 maxEntries = (3584-1-728-11)/112 = 2844/112 = **25**
+// 執行期上限 maxEntries = (3584-1-800-11)/112 = 2772/112 = **24**
 //（沿革：512／96 → 26；Task 5 的 "grp" → 640／104 → 23；
 //  Phase 4 的 "exe" → 640／112 → 21；本次把 ota 的 128 誠實列進預算並放大 buf → 25）。
-//   - 規格上限 20 台的悲觀值：728+11+20×112 = 2979，對 statusBuf[3584] 餘裕 604
-//   - 25 台（極限）：728+11+25×112 = 3539，餘裕只剩 44
-//   - 26 台：3651 > 3583，static_assert 會直接編譯失敗
+//   - 規格上限 20 台的悲觀值：800+11+20×112 = 3051，對 statusBuf[3584] 餘裕 532
+//   - 24 台（極限）：800+11+24×112 = 3499，餘裕只剩 84
+//   - 25 台：3611 > 3583，static_assert 會直接編譯失敗
 //
 // **日後若在 SlaveEntry／appendSlavesArray() 新增欄位，務必重新實算這個上界並
 // 更新這個常數**——static_assert 比較的只是這個常數本身，常數沒跟著新欄位變大，
@@ -404,9 +471,13 @@ const size_t STATUS_GROUP_MAX_BYTES = 120;
 // "staged_only"），最長的 error 是 13 字元（"slave_timeout"），兩者都在上界之內。
 const size_t STATUS_OTA_MAX_BYTES = 128;
 
+// (d) 1.1.0 的 "cred" 與 "battery"，最壞實算：
+//   `"cred":"shared",` 16 ＋ `"battery":{"mv":12500,"percent":100,"valid":false},` 51 ＝ 67，取 72。
+const size_t STATUS_CRED_BATTERY_MAX_BYTES = 72;
+
 const size_t STATUS_BASE_MAX_BYTES =
     STATUS_BASE_WITHOUT_GROUP_OTA_MAX_BYTES + STATUS_GROUP_MAX_BYTES
-    + STATUS_OTA_MAX_BYTES;   // 480 + 120 + 128 = 728
+    + STATUS_OTA_MAX_BYTES + STATUS_CRED_BATTERY_MAX_BYTES;   // 480 + 120 + 128 + 72 = 800
 
 // "slaves":[] 這個 key 與中括號本身
 const size_t SLAVES_KEY_OVERHEAD = 11;
@@ -414,12 +485,12 @@ const size_t SLAVES_KEY_OVERHEAD = 11;
 // ── 序列化緩衝區（Phase 4 Task 1 由 3072 放大到 3584）──
 //
 // 為什麼非放大不可：把 ota 的 128 bytes 誠實列進預算之後，
-// (3072-1-728-11)/112 = 2332/112 = 20，**恰好等於 HO_ESPNOW_MAX_SLAVES 而餘裕歸零**。
+// 當時的 3072 只放得下 20 台，**恰好等於 HO_ESPNOW_MAX_SLAVES 而餘裕歸零**。
 // 餘裕歸零代表「下一個欄位、甚至下一次重算發現少估了幾個 byte」就會編不過或截斷，
 // 而在這個檔案的歷史上，少估幾個 byte 已經發生過兩次（Task 5 的 96→97、
 // 以及同一個 commit 漏算 busy）。**靠壓縮餘裕過關正是靜默截斷缺陷回來的路徑。**
-// 3072 → 3584（+512）之後 (3584-1-728-11)/112 = 2844/112 = 25，餘裕回到 5 台，
-// 與 plan 決定 4.2 原本預期的「餘裕 5 台」一致。
+// 3072 → 3584（+512）之後 (3584-1-800-11)/112 = 2772/112 = 24，餘裕回到 4 台
+//（plan 決定 4.2 預期 5 台，1.1.0 加入 cred／battery 後少 1 台）。
 //
 // 代價：statusBuf 是 .bss，+512 bytes；MQTT buffer 是 heap，+512 bytes。
 // master 的 RAM 用量約 20%，這點增量不影響任何既有邊界。
@@ -818,6 +889,13 @@ void pulseRelay(uint16_t ms) {
 // ── 網路設定的 NVS 存取 ──
 void loadNetConfig() {
   netPrefs.begin("hoban", true);   // 唯讀
+  // 從沒設定過（連 ssid 這個鍵都沒有）才用預設 WiFi；重置過的設備鍵還在、值是空字串，
+  // 會照樣進 BLE 配網（見 clearNetConfig()）。
+  usingDefaultWifi = !netPrefs.isKey("ssid") && strlen(DEFAULT_WIFI_SSID) > 0;
+  if (usingDefaultWifi) {
+    strlcpy(ssid, DEFAULT_WIFI_SSID, sizeof(ssid));
+    strlcpy(password, DEFAULT_WIFI_PASS, sizeof(password));
+  }
   netPrefs.getString("ssid", ssid, sizeof(ssid));
   netPrefs.getString("pass", password, sizeof(password));
   netPrefs.getString("mqttsrv", mqttServer, sizeof(mqttServer));
@@ -833,8 +911,9 @@ void loadNetConfig() {
   if (lastApChannel > 13) lastApChannel = 0;   // 髒資料防呆
   savedApChannel = lastApChannel;
 
-  Serial.printf("[設定] SSID=%s 自訂伺服器=%s 繼電器=%s 上次AP channel=%u\n",
+  Serial.printf("[設定] SSID=%s%s 自訂伺服器=%s 繼電器=%s 上次AP channel=%u\n",
                 strlen(ssid) > 0 ? ssid : "(未設定)",
+                usingDefaultWifi ? "（預設）" : "",
                 useCustomServer ? "是" : "否",
                 hasRelay ? "有" : "無",
                 lastApChannel);
@@ -870,6 +949,7 @@ void saveNetConfig() {
 void clearNetConfig() {
   netPrefs.begin("hoban", false);
   netPrefs.clear();   // 連 apch 一起清掉：連 SSID 都沒了，記住的 AP channel 也失去意義
+  netPrefs.putString("ssid", "");   // 留下空值當標記：重置後要進 BLE 配網，不可又連回預設 WiFi
   netPrefs.end();
   savedApChannel = 0;
   Serial.println("[設定] NVS 網路設定已清除");
@@ -930,7 +1010,7 @@ class MyCallbacks : public BLECharacteristicCallbacks {
     if (!buffer) return;
     memcpy(buffer, data, len);
     buffer[len] = '\0';
-    Serial.printf("[BLE] 收到設定：%s\n", buffer);
+    Serial.printf("[BLE] 收到設定（%u bytes）\n", (unsigned)len);   // 內容含 WiFi 與 MQTT 密碼，不可印
 
     // 記憶體釋放只能有一條路徑：ho_relay2 的 onWrite 在成功分支呼叫 free(buffer) 後
     // 又在函式結尾再呼叫一次，靠 ESP.restart() 沒真的執行到才沒炸。這裡改成
@@ -1224,6 +1304,129 @@ const char* getDeviceId() {
   return deviceIdString.c_str();
 }
 
+// ── 電量檢測與第二按鈕（C3 的 GPIO 1 共用，移植自 ho_relay2.ino）──
+// 接線、原理與門檻的推導見 .claude/rules/gpio1-adc-button-shared.md。
+bool batterySenseAvailable = false;      // 開機自動偵測有沒有接分壓模組
+int lastBatteryMilliVolts = 0;           // 0 代表還沒量到
+int lastBatteryPercent = -1;             // -1 代表未知
+#if HAS_BATTERY_SENSE
+#define BATTERY_HAS_PULLUP 0                      // 焊了 100kΩ 上拉就改成 1
+#if BATTERY_HAS_PULLUP
+const float BATTERY_SCALE = 5.3f;                 // Vbat = (Vadc - offset) * scale
+const int BATTERY_OFFSET_MV = 187;                // 100k 上拉造成的固定抬升
+#else
+const float BATTERY_SCALE = 5.0f;                 // 模組原廠分壓比
+const int BATTERY_OFFSET_MV = 0;
+#endif
+const int BATTERY_BUTTON_MV = 500;       // 低於此值 → 疑似按鈕，要再開上拉確認
+const int BATTERY_SHORT_MV = 250;        // 開上拉後仍低於此值 → 真的被按鈕短路到地
+const int BATTERY_OPEN_MV = 2500;        // 高於此值 → 模組脫落／量測異常
+const int BATTERY_DETECT_MV = 600;       // 開下拉後高於此值 → 有分壓模組
+const int BATTERY_UNPOWERED_MV = 2000;   // 沒模組時開上拉約 3300；低於此值代表腳被外部拉低
+const int BATTERY_SAMPLES = 8;
+const unsigned long BATTERY_READ_INTERVAL_MS = 5000;
+unsigned long lastBatteryReadTime = 0;
+
+int readSenseMilliVolts(int samples) {
+  long total = 0;
+  for (int i = 0; i < samples; i++) total += analogReadMilliVolts(secondButton);
+  return (int)(total / samples);
+}
+
+// 2S 鋰電的放電曲線查表（單顆 SOC 曲線 ×2）。
+// 不用線性換算是因為鋰電中段極為平坦：7.74V 到 7.58V 之間就跨掉 20% 電量，
+// 而線性法會把這段算成 6%，App 上會看到「電量卡在 60% 很久然後瞬間掉光」。
+int batteryPercentFromMilliVolts(int mv) {
+  static const int curve[][2] = {
+    {8400, 100}, {8120, 90}, {7960, 80}, {7840, 70}, {7740, 60}, {7640, 50},
+    {7580, 40}, {7540, 30}, {7480, 20}, {7360, 10}, {6900, 5}, {6000, 0}
+  };
+  const int points = sizeof(curve) / sizeof(curve[0]);
+
+  if (mv >= curve[0][0]) return 100;
+  if (mv <= curve[points - 1][0]) return 0;
+
+  for (int i = 0; i < points - 1; i++) {
+    if (mv <= curve[i][0] && mv > curve[i + 1][0]) {
+      int mvSpan = curve[i][0] - curve[i + 1][0];
+      int pctSpan = curve[i][1] - curve[i + 1][1];
+      return curve[i + 1][1] + (mv - curve[i + 1][0]) * pctSpan / mvSpan;
+    }
+  }
+  return 0;
+}
+
+// 按鈕按住或模組脫落時讀值不可信，沿用舊值，避免 App 看到電量瞬間掉到 0
+void storeBatteryReading(int senseMv) {
+  lastBatteryReadTime = millis();
+  if (senseMv < BATTERY_BUTTON_MV || senseMv > BATTERY_OPEN_MV) return;
+  lastBatteryMilliVolts = (int)((senseMv - BATTERY_OFFSET_MV) * BATTERY_SCALE);
+  lastBatteryPercent = batteryPercentFromMilliVolts(lastBatteryMilliVolts);
+}
+
+// 必須在 checkStuckButtons() 之前呼叫。一定要用 ADC 判斷：有模組時腳上約 1.5V，
+// 落在數位輸入的灰色地帶，digitalRead 會誤判成按鈕按著。
+void detectBatterySense() {
+  const gpio_num_t pin = (gpio_num_t)secondButton;
+  analogReadResolution(12);
+  analogReadMilliVolts(secondButton);               // 先附掛成 ANALOG，之後才能設衰減與上下拉
+  analogSetPinAttenuation(secondButton, ADC_11db);
+  gpio_pullup_dis(pin);
+  gpio_pulldown_en(pin);
+  delay(20);
+  int pulldownMv = readSenseMilliVolts(BATTERY_SAMPLES);
+  gpio_pulldown_dis(pin);
+  gpio_pullup_en(pin);
+  delay(20);
+  int pullupMv = readSenseMilliVolts(BATTERY_SAMPLES);
+  gpio_pullup_dis(pin);
+  Serial.printf("[電量] 指紋 開下拉 %d mV / 開上拉 %d mV"
+                "（沒模組≈0/3300、模組沒電≈0/470、模組有電≈1300/1700）\n", pulldownMv, pullupMv);
+
+  batterySenseAvailable = (pulldownMv >= BATTERY_DETECT_MV);
+  if (batterySenseAvailable) {
+    delay(20);
+    storeBatteryReading(readSenseMilliVolts(BATTERY_SAMPLES));
+    Serial.printf("[電量] 已啟用：%d mV（%d%%）\n", lastBatteryMilliVolts, lastBatteryPercent);
+    return;
+  }
+  pinMode(secondButton, INPUT_PULLUP);
+  Serial.printf("[電量] 沒有分壓模組，GPIO %d 當一般按鈕\n", secondButton);
+  if (pullupMv < BATTERY_UNPOWERED_MV) {
+    // 模組接了但沒供電（或腳短路）時，按鈕模式會看成一直按著，長按重置會把設定清光
+    secondButtonUsable = false;
+    Serial.printf("⚠ [電量] GPIO %d 被外部拉低（分壓模組沒供電？），本次開機停用第二按鈕\n", secondButton);
+  }
+}
+
+void updateBatteryReading() {
+  if (!batterySenseAvailable || millis() - lastBatteryReadTime < BATTERY_READ_INTERVAL_MS) return;
+  storeBatteryReading(readSenseMilliVolts(BATTERY_SAMPLES));
+}
+#endif
+
+bool secondButtonDown() {
+#if HAS_BATTERY_SENSE
+  if (batterySenseAvailable) {
+    if (analogReadMilliVolts(secondButton) >= BATTERY_BUTTON_MV) return false;
+    // 電池斷開時也會讀到接近 0；開上拉再量一次，只有按鈕直接短路到地才會仍接近 0
+    gpio_pullup_en((gpio_num_t)secondButton);
+    delay(5);
+    int pullupMv = analogReadMilliVolts(secondButton);
+    gpio_pullup_dis((gpio_num_t)secondButton);
+    if (pullupMv < BATTERY_SHORT_MV) return true;
+    static unsigned long lastNotButtonWarn = 0;     // loop 每圈都會走到，限頻印
+    if (lastNotButtonWarn == 0 || millis() - lastNotButtonWarn > 60000) {
+      lastNotButtonWarn = millis();
+      Serial.printf("⚠ [電量] GPIO %d 被拉低但不是按鈕（開上拉後 %d mV，電池斷開？），不觸發重置\n",
+                    secondButton, pullupMv);
+    }
+    return false;
+  }
+#endif
+  return digitalRead(secondButton) == LOW;
+}
+
 // ── 開機按鈕自檢 ──
 // 短暫取樣兩支按鈕腳，整段都是 LOW 即判定卡住並停用其按鈕功能。
 // 必須在 pinMode(..., INPUT_PULLUP) 之後呼叫，但絕不能早於 initRelayPins()（繼電器安全鐵則）。
@@ -1235,12 +1438,12 @@ void checkStuckButtons() {
 
   for (int i = 0; i < totalSamples; i++) {
     if (digitalRead(bootButton) == LOW) bootLowCount++;
-    if (digitalRead(secondButton) == LOW) secondLowCount++;
+    if (secondButtonDown()) secondLowCount++;
     delay(BTN_SELFTEST_INTERVAL);
   }
 
   bootButtonUsable = (bootLowCount < totalSamples);
-  secondButtonUsable = (secondLowCount < totalSamples);
+  if (secondLowCount >= totalSamples) secondButtonUsable = false;  // 只往停用改，detectBatterySense() 可能已停用
 
   if (bootButtonUsable && secondButtonUsable) {
     Serial.println("按鈕自檢: 正常");
@@ -1261,7 +1464,7 @@ void checkStuckButtons() {
 // 長按重置（見 updateResetButton()）認兩支腳中任一支，一律走這裡判斷。
 bool anyResetButtonPressed() {
   if (bootButtonUsable && digitalRead(bootButton) == LOW) return true;
-  if (secondButtonUsable && digitalRead(secondButton) == LOW) return true;
+  if (secondButtonUsable && secondButtonDown()) return true;
   return false;
 }
 
@@ -2396,10 +2599,10 @@ void formatSlaveVersion(int idx, char* out, size_t outSize) {
 
 // 把 slaves 陣列加進 master 的狀態 doc。
 // 條目數量以 Task 1 的容量常數推算的上界為準；照**現行**數值
-// （STATUS_BUF_SIZE=3584／STATUS_BASE_MAX_BYTES=728／SLAVES_KEY_OVERHEAD=11／
-// SLAVE_ENTRY_MAX_BYTES=112）算出 maxEntries = (3584-1-728-11)/112 = 25
+// （STATUS_BUF_SIZE=3584／STATUS_BASE_MAX_BYTES=800／SLAVES_KEY_OVERHEAD=11／
+// SLAVE_ENTRY_MAX_BYTES=112）算出 maxEntries = (3584-1-800-11)/112 = 24
 // （沿革見 SLAVE_ENTRY_MAX_BYTES 宣告處）。
-// 25 ≥ HO_ESPNOW_MAX_SLAVES = 20，這條截斷路徑永遠走不到，
+// 24 ≥ HO_ESPNOW_MAX_SLAVES = 20，這條截斷路徑永遠走不到，
 // 且已有 static_assert 在編譯期擋住「有人把 statusBuf 改小」。
 // 保留執行期截斷的意義是：萬一真的走到，App 看得到 slaves_truncated、
 // 序列埠也會告警，而不是靜默給出一份不完整的清單。
@@ -5015,8 +5218,8 @@ void subscribeAllControlTopics() {
 // 關於「在 mqttClient.loop() 的 callback 裡呼叫 subscribe() 是否會踩壞
 // PubSubClient 的收包 buffer」（Task 4 review 已查證，結論是**不會**，
 // 記在這裡免得未來又有人重新擔心一次）：
-//   - FIND_BEST_SERVER 這條路徑會在 mqttCallback() 內一路走到 quickConnect*()，
-//     而 topic／payload 指標是直接指進 PubSubClient 的 this->buffer 的。
+//   - 1.1.0 起 FIND_BEST_SERVER 在 callback 內只斷線，重連交給 loop()；以下針對日後又在 callback 內訂閱的情況。
+//     topic／payload 指標是直接指進 PubSubClient 的 this->buffer 的。
 //   - 但 PubSubClient::subscribe(topic) 預設 QoS 0（PubSubClient.cpp:605-607），
 //     所以 PubSubClient::loop() 裡的 PUBACK 分支（:402-413）根本走不到；
 //   - 就算走到，msgId 是在 :403、**呼叫 callback 之前**就存進區域變數的，
@@ -5067,12 +5270,66 @@ void controlSubscribeScheduler() {
 }
 
 // ── MQTT 連線 ──
-// 連線到指定的預設伺服器
-bool quickConnectToIndex(int index) {
-  if (index < 0 || index >= DEFAULT_SERVER_COUNT) return false;
-  const MqttServerConfig& cfg = DEFAULT_SERVERS[index];
+// 背景對時，不阻塞。TLS 驗憑證效期需要正確時間。
+void ensureNtpStarted() {
+  static bool started = false;
+  if (started) return;
+  started = true;
+  configTime(0, 0, "time.stdtime.gov.tw", "pool.ntp.org", "time.google.com");
+}
 
-  mqttClient.setServer(cfg.server, cfg.port);
+// 自架 broker 現在能不能試；不能就零成本略過，改試公共 broker
+bool selfHostedEligible() {
+  return strlen(HOBAN_MQTT_SHARED_PASS) > 0
+         && time(nullptr) > 1700000000          // 還沒對時前是 1970 年
+         && ESP.getFreeHeap() >= TLS_MIN_FREE_HEAP;
+}
+
+// 先單獨解析 DNS，再補發心跳。DNS 最壞約 15 秒且不受任何逾時參數管，
+// 與後面的 TCP＋TLS＋CONNACK（最壞 3+8+3 秒）連在一起會逼近 slave 的 30 秒失聯門檻，
+// 拆成兩段、中間補心跳，每段都在 15 秒上下。之後連線時的解析走 lwIP 快取。
+bool resolveHost(const char* host) {
+  IPAddress ip;
+  maintainEspNow();
+  bool res = WiFi.hostByName(host, ip) == 1;
+  maintainEspNow();
+  // 後面還有一段長阻塞，心跳是沒有 ACK 的廣播，只發一則剛好掉包的話 slave 會失聯放開繼電器
+  for (int i = 1; i < HEARTBEAT_BURST_COUNT; i++) {
+    delay(HEARTBEAT_BURST_GAP);
+    sendHeartbeat();
+  }
+  if (!res) Serial.printf("[MQTT] %s DNS 解析失敗\n", host);
+  return res;
+}
+
+void buildOfflineJson(const char* server, char* buf, size_t size) {
+  JsonDocument doc;
+  doc["device_id"] = getDeviceId();
+  doc["status"] = "offline";
+  doc["server"] = server;
+  doc["timestamp"] = millis() / 1000;
+  if (serializeJson(doc, buf, size) >= size - 1) {
+    Serial.println("⚠ [MQTT] LWT JSON 被截斷，改用最小 will");
+    snprintf(buf, size, "{\"device_id\":\"%s\",\"status\":\"offline\"}", getDeviceId());
+  }
+}
+
+// 連線到一台 broker（預設清單與自訂伺服器共用）。只負責連線，成功後的收尾見 onMqttConnected()。
+bool mqttConnectTo(const char* server, int port, const char* user, const char* pass, bool tls) {
+  if (!resolveHost(server)) return false;
+
+  mqttClient.disconnect();
+  espClient.stop();
+  tlsClient.stop();
+  if (tls) {
+    tlsClient.setCACert(ISRG_ROOT_X1_PEM);
+    tlsClient.setConnectionTimeout(3000);  // 毫秒；也是之後 write() 的逾時（預設 30 秒會害 slave 失聯）
+    tlsClient.setHandshakeTimeout(8);      // 秒；不設的話預設 120 秒
+    mqttClient.setClient(tlsClient);
+  } else {
+    mqttClient.setClient(espClient);
+  }
+  mqttClient.setServer(server, port);
   mqttClient.setCallback(mqttCallback);
   mqttClient.setKeepAlive(30);
   // Phase 2b：buffer 由 1024 擴到 MQTT_BUFFER_SIZE，才放得下 20 台的 slaves 陣列。
@@ -5085,32 +5342,32 @@ bool quickConnectToIndex(int index) {
   }
   mqttClient.setSocketTimeout(3);
 
-  const char* deviceId = getDeviceId();
-  String statusTopic = String("hoban/") + deviceId + "/status";
-
-  JsonDocument willDoc;
-  willDoc["device_id"] = deviceId;
-  willDoc["status"] = "offline";
-  willDoc["server"] = cfg.server;
-  willDoc["timestamp"] = millis() / 1000;
+  String statusTopic = String("hoban/") + getDeviceId() + "/status";
   char willBuf[192];
-  size_t willLen = serializeJson(willDoc, willBuf, sizeof(willBuf));
-  if (willLen >= sizeof(willBuf) - 1) {
-    Serial.println("⚠ [MQTT] LWT JSON 被截斷，改用最小 will");
-    snprintf(willBuf, sizeof(willBuf), "{\"device_id\":\"%s\",\"status\":\"offline\"}", deviceId);
-  }
+  buildOfflineJson(server, willBuf, sizeof(willBuf));
 
-  Serial.printf("[MQTT] 嘗試 %s …\n", cfg.server);
-  bool res = mqttClient.connect(deviceId, cfg.username, cfg.password,
+  Serial.printf("[MQTT] 嘗試 %s:%d%s（free heap %u）…\n", server, port, tls ? "（TLS）" : "",
+                (unsigned)ESP.getFreeHeap());
+  unsigned long startedAt = millis();
+  bool res = mqttClient.connect(getDeviceId(), user, pass,
                                 statusTopic.c_str(), 1, true, willBuf, true);
+  maintainEspNow();
   if (!res) {
-    Serial.printf("[MQTT] %s 失敗，state=%d\n", cfg.server, mqttClient.state());
+    Serial.printf("[MQTT] %s 失敗，state=%d（%lu ms）\n", server, mqttClient.state(), millis() - startedAt);
+    if (tls) {
+      char err[100] = "";
+      int code = tlsClient.lastError(err, sizeof(err));
+      if (code != 0) Serial.printf("[MQTT] TLS 錯誤 %d: %s\n", code, err);
+      tlsClient.stop();   // 放掉約 40~50 KB
+    }
     return false;
   }
+  Serial.printf("[MQTT] 已連線 %s（%lu ms，free heap %u）\n", server, millis() - startedAt,
+                (unsigned)ESP.getFreeHeap());
+  return true;
+}
 
-  currentServerIndex = index;
-  usingCustomServer = false;
-  Serial.printf("[MQTT] 已連線 %s\n", cfg.server);
+void onMqttConnected() {
   // Task 4：master 自己的 control topic 與名冊上每一台的都要訂（見該函式註釋）
   subscribeAllControlTopics();
   publishStatus();
@@ -5119,64 +5376,43 @@ bool quickConnectToIndex(int index) {
   // （最壞一整輪 SLAVE_STATUS_CYCLE_MS）。標記 dirty 而不是當場連發 21 則，
   // 理由見 slaveStatusScheduler() 上方對背靠背發布的分析。
   markAllSlavesDirty();
+}
+
+bool quickConnectToIndex(int index) {
+  if (index < 0 || index >= DEFAULT_SERVER_COUNT) return false;
+  const MqttServerConfig& cfg = DEFAULT_SERVERS[index];
+  if (!mqttConnectTo(cfg.server, cfg.port, cfg.username, cfg.password, cfg.selfHosted)) return false;
+  currentServerIndex = index;
+  usingCustomServer = false;
+  onMqttConnected();
   return true;
 }
 
-// 連線到使用者自訂伺服器。結構與 quickConnectToIndex() 相同，差別：
-// 用 mqttServer/mqttPort，帳密有值才傳、否則傳 NULL，且不更新 currentServerIndex
-// （currentServerIndex 只追蹤「輪詢到預設清單的第幾台」，自訂伺服器不佔用這個游標，
-// 避免自訂伺服器斷線後，預設清單的輪詢起點被誤導到不相關的位置）。
+// 連線到使用者自訂伺服器。帳密有值才傳，且不更新 currentServerIndex。
 bool quickConnectCustom() {
-  mqttClient.setServer(mqttServer, mqttPort);
-  mqttClient.setCallback(mqttCallback);
-  mqttClient.setKeepAlive(30);
-  // Phase 2b：buffer 由 1024 擴到 MQTT_BUFFER_SIZE，才放得下 20 台的 slaves 陣列。
-  // setBufferSize() 內部是 realloc，heap 不足會回 false 而 buffer 停在舊大小，
-  // 之後每一次大狀態發布都會靜默失敗，所以一定要檢查。
-  if (!mqttClient.setBufferSize(MQTT_BUFFER_SIZE)) {
-    Serial.printf("⚠ [MQTT] setBufferSize(%u) 失敗，buffer 仍為 %u，"
-                  "帶 slaves 陣列的狀態將無法發布\n",
-                  (unsigned)MQTT_BUFFER_SIZE, (unsigned)mqttClient.getBufferSize());
-  }
-  mqttClient.setSocketTimeout(3);
-
-  const char* deviceId = getDeviceId();
-  String statusTopic = String("hoban/") + deviceId + "/status";
-
-  JsonDocument willDoc;
-  willDoc["device_id"] = deviceId;
-  willDoc["status"] = "offline";
-  willDoc["server"] = mqttServer;
-  willDoc["timestamp"] = millis() / 1000;
-  char willBuf[192];
-  size_t willLen = serializeJson(willDoc, willBuf, sizeof(willBuf));
-  if (willLen >= sizeof(willBuf) - 1) {
-    Serial.println("⚠ [MQTT] LWT JSON 被截斷，改用最小 will");
-    snprintf(willBuf, sizeof(willBuf), "{\"device_id\":\"%s\",\"status\":\"offline\"}", deviceId);
-  }
-
   const char* user = (strlen(mqttUsername) > 0) ? mqttUsername : NULL;
   const char* pass = (strlen(mqttPassword) > 0) ? mqttPassword : NULL;
-
-  Serial.printf("[MQTT] 嘗試自訂伺服器 %s …\n", mqttServer);
-  bool res = mqttClient.connect(deviceId, user, pass,
-                                statusTopic.c_str(), 1, true, willBuf, true);
-  if (!res) {
-    Serial.printf("[MQTT] 自訂伺服器 %s 失敗，state=%d\n", mqttServer, mqttClient.state());
-    return false;
-  }
-
+  if (!mqttConnectTo(mqttServer, mqttPort, user, pass, false)) return false;
   usingCustomServer = true;
-  Serial.printf("[MQTT] 已連線自訂伺服器 %s\n", mqttServer);
-  // Task 4：理由與 quickConnectToIndex() 完全相同
-  subscribeAllControlTopics();
-  publishStatus();
-  markAllSlavesDirty();
+  onMqttConnected();
+  return true;
+}
+
+// App 藍牙配網一律會帶 server（預設 mqttgo.io），等於每台都有「自訂伺服器」，
+// 自架那台永遠輪不到。所以指到這些已知主機時不算自訂，照預設清單走。
+bool customServerActive() {
+  static const char* const knownHosts[] = {
+    "mqttgo.io", "broker.emqx.io", "mqtt.eclipseprojects.io", "broker.hivemq.com", "broker.hoban.tw",
+  };
+  if (!useCustomServer || mqttServer[0] == '\0') return false;
+  for (const char* host : knownHosts) {
+    if (strcasecmp(mqttServer, host) == 0) return false;
+  }
   return true;
 }
 
 // ── smartConnect() 的輪詢游標 ──
-// 語義維持不變：自訂伺服器優先，然後從上次成功的位置（currentServerIndex）輪詢預設清單。
+// 自訂伺服器優先，然後固定從 DEFAULT_SERVERS[0]（自架 broker）開始輪詢預設清單。
 // 差別在於「一次呼叫只嘗試一台」，剩下的交給 loop() 既有的 10 秒重連節奏推進。
 //
 // 為什麼非改不可（review 抓到的 Critical）：單次 mqttClient.connect() 對不可達目標
@@ -5219,7 +5455,7 @@ void smartConnect() {
     return;
   }
 
-  bool hasCustom = (useCustomServer && strlen(mqttServer) > 0);
+  bool hasCustom = customServerActive();
   if (hasCustom != mqttLastHasCustom) {
     // useCustomServer／mqttServer 被改動（BLE 配網、之後 Phase 的設定指令）：
     // 游標對應的是舊設定，直接歸零重新開始，避免跳過自訂伺服器或停在無意義的位置
@@ -5236,21 +5472,58 @@ void smartConnect() {
     return;   // 本次呼叫只嘗試這一台，其餘交給 loop() 的 10 秒節奏
   }
 
-  int index = (currentServerIndex + mqttProbeOffset) % DEFAULT_SERVER_COUNT;
-  mqttProbeOffset++;
+  if (DEFAULT_SERVERS[mqttProbeOffset].selfHosted && !selfHostedEligible()) {
+    Serial.println("[MQTT] 略過自架 broker（沒有密碼、還沒對時或記憶體不足）");
+    mqttProbeOffset++;
+  }
+  int index = mqttProbeOffset++;
   if (quickConnectToIndex(index)) {
-    // quickConnectToIndex() 成功時會把 currentServerIndex 更新為 index，
-    // 下一輪重連自然從這台開始
     resetMqttProbe();
     return;
   }
-
   if (mqttProbeOffset >= DEFAULT_SERVER_COUNT) {
-    // 一輪都試完了：起點往後推一台，避免永遠卡在同一台開頭
-    currentServerIndex = (currentServerIndex + 1) % DEFAULT_SERVER_COUNT;
     resetMqttProbe();
-    Serial.println("[MQTT] 本輪所有伺服器都連不上，下次改從下一台開始");
+    Serial.println("[MQTT] 本輪所有伺服器都連不上，下次從頭再試");
   }
+}
+
+// 連在公共 broker 時，每 10 分鐘（以及剛對時完成時）試著回自架 broker。
+// 先用 TCP 探測，通了才斷線；之後由 loop() 的重連流程從自架那台開始連。
+// 配對、點動、群組指令、OTA 進行中不換台，避免打斷（點動靠 maintainEspNow() 放開，阻塞會把它拖長）。
+// 擋不住什麼：TCP 通了但 TLS 或帳號失敗時，會多離線一輪（約 10~20 秒）再回公共 broker。
+// 子設備在舊 broker 上的 retained online 也不清：補發離線會讓後端誤判子設備斷線。
+void maybeReturnToSelfHosted() {
+  static unsigned long lastTryAt = 0;
+  static bool triedSinceTimeReady = false;
+  if (onSelfHosted() || usingCustomServer) {
+    lastTryAt = millis();
+    triedSinceTimeReady = true;
+    return;
+  }
+  if (pairingMode || pulseActive || groupCmdActive() || otaSessionBusy() || !selfHostedEligible()) return;
+  if (triedSinceTimeReady && millis() - lastTryAt < SELFHOST_RETURN_PROBE_MS) return;
+  triedSinceTimeReady = true;
+
+  const MqttServerConfig& self = DEFAULT_SERVERS[0];
+  bool reachable = false;
+  if (resolveHost(self.server)) {
+    WiFiClient probe;
+    reachable = probe.connect(self.server, self.port, 3000);
+    probe.stop();
+    maintainEspNow();
+  }
+  lastTryAt = millis();
+  Serial.printf("[MQTT] 回自架 broker 探測：%s\n", reachable ? "可連，切換" : "不通");
+  if (!reachable) return;
+
+  // 正常 DISCONNECT 不會觸發 LWT，不補這則的話舊 broker 上會永遠留著 retained online
+  char buf[192];
+  buildOfflineJson(currentServerName(), buf, sizeof(buf));
+  String topic = String("hoban/") + getDeviceId() + "/status";
+  mqttClient.publish(topic.c_str(), buf, true);
+  maintainEspNow();
+  mqttClient.disconnect();
+  resetMqttProbe();
 }
 
 // ── Task 3 review 修正（Critical）：publish() 真正的阻塞上界是 10 秒，不是 3 秒 ──
@@ -5358,6 +5631,17 @@ void buildStatusDoc(JsonDocument& doc) {
   dev["channel"] = currentChannel;
   dev["long_range"] = longRangeEnabled;
   dev["free_heap"] = (uint32_t)ESP.getFreeHeap();
+
+  doc["cred"] = onSelfHosted() ? "shared" : "public";   // 後台與 App 用來分辨連在哪一種 broker
+#if HAS_BATTERY_SENSE
+  updateBatteryReading();
+  if (batterySenseAvailable) {
+    JsonObject battery = doc["battery"].to<JsonObject>();
+    battery["mv"] = lastBatteryMilliVolts;
+    battery["percent"] = lastBatteryPercent;
+    battery["valid"] = (lastBatteryPercent >= 0);
+  }
+#endif
 
   appendGroupResult(doc);
 
@@ -5827,16 +6111,11 @@ void handleMasterCommand(const String& message) {
     espNowDelay(1000);
     ESP.restart();
   } else if (message == "FIND_BEST_SERVER") {
+    // 只斷線並歸零游標，約 1 秒後由 loop() 從頭重連。不在這裡直接連：本函式在
+    // mqttClient.loop() 的回呼裡，再疊一層 TLS 握手會吃光 loopTask 的 8 KB 堆疊。
     mqttClient.disconnect();
-    espNowDelay(500);
-    // 語義是「重新挑一台最好的」，所以先把輪詢游標歸零，從自訂伺服器重新開始。
-    // 注意：smartConnect() 現在一次只試一台（見該函式註釋），若第一台連不上，
-    // 後續會由 loop() 每 10 秒推進一台，不會在這裡一口氣試完全部而卡住心跳。
     resetMqttProbe();
-    smartConnect();
-    // FIND_BEST_SERVER 未被 10 秒節流覆蓋的修正：這裡也要更新，否則 loop() 誤以為
-    // 距離上次重連已滿 10 秒，緊接著又觸發一次最壞 18 秒的阻塞連線。
-    lastMqttReconnectAt = millis();
+    lastMqttReconnectAt = millis() - 9000;
   } else if (message == "HASRELAY:ON" || message == "HASRELAY:OFF") {
     hasRelay = (message == "HASRELAY:ON");
     saveNetConfig();
@@ -6049,6 +6328,9 @@ void setup() {
   pinMode(bootButton, INPUT_PULLUP);
   pinMode(secondButton, INPUT_PULLUP);
   delay(50);  // 等內部提升電阻把腳位拉穩再取樣
+#if HAS_BATTERY_SENSE
+  detectBatterySense();  // 必須早於 checkStuckButtons()：決定 GPIO 1 走 ADC 還是數位按鈕
+#endif
 
   checkStuckButtons();  // 必須早於任何按鈕流程，卡住的腳會在此被排除
 
@@ -6083,9 +6365,21 @@ void setup() {
   // BLE 只在「沒有 WiFi 設定」時啟動，與 ho_relay2 一致。
   // 原因：BLE stack 約佔 50~70KB heap，且與 WiFi 共用 2.4G 射頻。
   // 配網是一次性動作，完成後 ESP.restart()，之後不再開 BLE。
-  if (hasWifiConfig()) {
-    connectToWiFi();
-  } else {
+  if (hasWifiConfig()) connectToWiFi();
+  if (usingDefaultWifi) {
+    if (WiFi.status() != WL_CONNECTED) connectToWiFi();   // 預設 WiFi 多給一次機會
+    if (WiFi.status() == WL_CONNECTED) {
+      saveNetConfig();   // 連上過才存，之後等同一般設定：斷線會一直重連，不再退回配網
+    } else {
+      // 現場沒有預設 WiFi：視同未設定，進 BLE 配網；下次開機會再試一次預設值
+      Serial.println("[WiFi] 預設 WiFi 連不上，改進藍牙配網");
+      WiFi.disconnect(false);
+      ssid[0] = '\0';
+      password[0] = '\0';
+    }
+    usingDefaultWifi = false;
+  }
+  if (!hasWifiConfig()) {
     bleConfigMode = true;
     // 本次開機不會關聯 WiFi，channel 會停在 WIFI_STA 預設的 1。
     // 先切回 NVS 記住的 AP channel，避免已配對的 slave 在整個配網過程中失聯關籠
@@ -6217,6 +6511,7 @@ void loop() {
   static unsigned long lastStatusPub = 0;
 
   if (!bleConfigMode && WiFi.status() == WL_CONNECTED) {
+    ensureNtpStarted();
     if (!mqttClient.connected()) {
       if (now - lastMqttReconnectAt > 10000) {
         smartConnect();
@@ -6272,6 +6567,8 @@ void loop() {
         lastStatusPub = now;
         publishStatus();
       }
+
+      maybeReturnToSelfHosted();
     }
   }
 

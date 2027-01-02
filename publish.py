@@ -185,7 +185,7 @@ def check_no_public_secret(project_dir):
     注意 /cfw/ 本身也不設 token（後台 controller-firmware-hosting.md），網址格式可預測，
     「擋公開網址」擋的是 GitHub Release 這種會被搜尋、列出的地方，不是讓 .bin 變成拿不到。
 
-    它擋不住什麼：只看 secrets.h 這個檔名與這兩個巨集；把秘密值寫死在 .ino 或改用別的
+    它擋不住什麼：只看 secrets.h 這個檔名與這三個巨集（含預設 WiFi 密碼）；把秘密值寫死在 .ino 或改用別的
     檔名都擋不住。另外沒有 secrets.h 時照常發佈，那份韌體只會用公共 broker。
     """
     path = os.path.join(project_dir, 'secrets.h')
@@ -198,7 +198,7 @@ def check_no_public_secret(project_dir):
     # 只去 // 與 /* */；字串裡剛好有 // 會被截掉 → 對不上空字串的樣式 → 照樣當成有值（fail-closed）
     text = re.sub(r'/\*.*?\*/', '', text, flags=re.DOTALL)
     text = re.sub(r'//[^\n]*', '', text)
-    for name in ('HOBAN_MQTT_SECRET', 'HOBAN_MQTT_SHARED_PASS'):
+    for name in ('HOBAN_MQTT_SECRET', 'HOBAN_MQTT_SHARED_PASS', 'DEFAULT_WIFI_PASS'):
         if name not in text:
             continue
         # fail-closed：看得懂而且確定是空字串才放行，看不懂的寫法一律當成有值。

@@ -30,7 +30,7 @@ Phase 4 Task 1 的 review M4 抓到 `ho_master1/readme.md` 的
                 `esp_ota_set_boot_partition` / `#include <Update.h>` / `Update.begin(`
                 / `setRedirectLimit` / `HTTPC_STRICT_FOLLOW_REDIRECTS`
                 / `HTTPC_FORCE_FOLLOW_REDIRECTS`
-  9. LR 掛鉤 —— `otaSessionBusy()` 的呼叫點數量必須仍是 **6**（定義 1 ＋ `otaStart()` 1
+  9. LR 掛鉤 —— `otaSessionBusy()` 的呼叫點數量必須仍是 **7**（`maybeReturnToSelfHosted()` 1 ＋ 定義 1 ＋ `otaStart()` 1
                 ＋ `otaRelayStaged()` 1 ＋ `update_slave` 2 ＋ `updateStatusLed()` 1）
                 （readme 宣稱「LR 互斥守衛現在並不存在」，這條讓那句話會過期時吵）
                 ⚠ 這個數字在 `00a934c` 由 3 改成 6，**而這一行當時漏改** ——
@@ -276,7 +276,7 @@ BANNED_IN_DOCS = [
     # 遷移表格「| 常數 | 舊值 | **新值** |」是合法寫法，例外限定成
     # 「markdown 表格列，且同一列出現粗體的新值」——換行敘述句不適用。
     ('舊 SLAVE_ENTRY 104',     r'SLAVE_ENTRY_MAX_BYTES\D{0,4}104', r'^\|.*\*\*112\*\*'),
-    ('舊 STATUS_BASE 640',     r'STATUS_BASE_MAX_BYTES\s*(=|＝|\|)\s*640', r'^\|.*\*\*728\*\*'),
+    ('舊 STATUS_BASE 640',     r'STATUS_BASE_MAX_BYTES\s*(=|＝|\|)\s*640', r'^\|.*\*\*800\*\*'),
     # 這兩條是突變驗證抓出來的缺口：原本只禁「mqtt buffer 3328」這種散文寫法，
     # 沒禁「| `MQTT_BUFFER_SIZE` | 3328 |」這種**常數表格列**，於是表格裡寫回舊值
     # 完全不會被抓到。缺口是靠「故意打壞→看腳本會不會叫」發現的，不是靠讀腳本。
@@ -330,8 +330,8 @@ DOC_MUST_CONTAIN = [
 #（例如 connect(host, port, timeout) 那條多載自帶 timeout）它抓不到；
 # 也不驗數值是否合理 —— 把 6 改成 60 仍然只有一次呼叫，**逐字比對才是擋住那個的原因**。
 EXACT_ONCE_IN_MASTER = [
-    ('TLS 握手逾時（C3）', 'setHandshakeTimeout', 'otaTls->setHandshakeTimeout(6);'),
-    ('TCP connect 逾時（C3）', 'setConnectionTimeout', 'otaTls->setConnectionTimeout(6000);'),
+    ('TLS 握手逾時（C3）', 'otaTls->setHandshakeTimeout', 'otaTls->setHandshakeTimeout(6);'),
+    ('TCP connect 逾時（C3）', 'otaTls->setConnectionTimeout', 'otaTls->setConnectionTimeout(6000);'),
     ('不跟隨重定向（C1）', 'setFollowRedirects',
      'otaHttp->setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);'),
     ('走 IP 連線、帶 host 做 SNI（C3）', 'otaTls->connect(',
@@ -446,7 +446,8 @@ def main():
     key_overhead = const('SLAVES_KEY_OVERHEAD')
     base_parts = [const('STATUS_BASE_WITHOUT_GROUP_OTA_MAX_BYTES'),
                   const('STATUS_GROUP_MAX_BYTES'),
-                  const('STATUS_OTA_MAX_BYTES')]
+                  const('STATUS_OTA_MAX_BYTES'),
+                  const('STATUS_CRED_BATTERY_MAX_BYTES')]
     max_slaves = None
     m = re.search(r'#define HO_ESPNOW_MAX_SLAVES\s+(\d+)', src)
     if m:
@@ -462,7 +463,7 @@ def main():
         print('容量複算：(%d-1-%d-%d)/%d = %d ≥ %d  %s'
               % (buf, base, key_overhead, entry, max_entries, max_slaves,
                  'OK' if ok else 'FAIL'))
-        print('  STATUS_BASE 分項：%d + %d + %d = %d' % tuple(base_parts + [base]))
+        print('  STATUS_BASE 分項：%d + %d + %d + %d = %d' % tuple(base_parts + [base]))
 
         # 「maxEntries 是 N」這類**單獨寫出來的**數字，必須等於算出來的 25。
         cross_check({
@@ -565,8 +566,8 @@ def main():
     #   4. **它會誘使人為了讓數字好看而不重構**。發現這種壓力時，
     #      正確的反應是改期望值＋改文件，不是放棄重構。
     n_busy = len([1 for _, line in code_lines if 'otaSessionBusy(' in line])
-    if n_busy != 6:
-        failures.append('[LR 掛鉤] otaSessionBusy() 的非註釋出現次數是 %d（期望 6：'
+    if n_busy != 7:
+        failures.append('[LR 掛鉤] otaSessionBusy() 的非註釋出現次數是 %d（期望 7：maybeReturnToSelfHosted() 1 處 + '
                         '定義 1 處 + otaStart() 1 處 + otaRelayStaged() 1 處 + '
                         'update_slave 2 處（拒絕重入、格式錯誤不得殺掉進行中的工作階段）'
                         ' + updateStatusLed() 1 處）。'

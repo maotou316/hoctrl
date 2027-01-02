@@ -217,12 +217,12 @@ buffer 會停在 `PubSubClient` 建構子給的 `MQTT_MAX_PACKET_SIZE` ＝ **256
   —— 此時序列埠上方應同時有
   `⚠ [MQTT] setBufferSize(3840) 失敗，buffer 仍為 <舊值>…`，代表 realloc 失敗。
 - 出現 `⚠ [MQTT] slaves 陣列被截斷：名冊 20 台，只放得下 <n> 台`
-  —— 執行期上限 `maxEntries` 算出來是 **25**，20 台不該被截斷。
+  —— 執行期上限 `maxEntries` 算出來是 **24**，20 台不該被截斷。
 
 **【觀察項】**
 - Task 2 在另一台板子上實測到的是 **2100 bytes**。你這台可能不同：
   `<N>` 受 **SSID 長度**與**有沒有設自訂 MQTT 伺服器**影響（那台測試板基礎欄位
-  只吃 310 bytes，遠低於 728 的預算）。**只要 < 3584 就是 PASS，不必等於 2100。**
+  只吃 310 bytes，遠低於 800 的預算）。**只要 < 3584 就是 PASS，不必等於 2100。**
   **而且 2100 是 Phase 2b 韌體的數字** —— Phase 4 Task 1 每筆 slave 多了 `"exe"`
   （20 台約 +160 bytes），實測值會比 2100 大，這是預期的。
 - `[群組]` 相關欄位若之前下過群組指令會多出 `"group"` 物件，`<N>` 會再大幾十 bytes，
@@ -232,7 +232,7 @@ buffer 會停在 `PubSubClient` 建構子給的 `MQTT_MAX_PACKET_SIZE` ＝ **256
 >
 > - **擋得住**：20 台的 JSON 在**你這台的實際設定下**放不下 `statusBuf`。
 > - **擋不住悲觀情境。** `<N>` 量的是**當下的**基礎欄位大小，而
->   `STATUS_BASE_MAX_BYTES = 728`（480＋120＋128）是留給**最壞情況**的：
+>   `STATUS_BASE_MAX_BYTES = 800`（480＋120＋128＋72）是留給**最壞情況**的：
 >   63 字元的自訂 MQTT 伺服器位址（`"server"` 欄位最壞 75 bytes）＋ 長 SSID。
 >   **短 SSID、沒設自訂伺服器的板子量出來會樂觀好幾百 bytes** ——
 >   PASS 只代表「這台這個設定放得下」，**不代表悲觀上界成立**。
@@ -300,8 +300,8 @@ buffer 會停在 `PubSubClient` 建構子給的 `MQTT_MAX_PACKET_SIZE` ＝ **256
 >
 > - **擋得住**：發布路徑上的靜默截斷（broker 上收到的是完整 20 筆、不是半截）。
 > - **擋不住悲觀情境**（理由與第 2 項完全相同：`<N>` 是這台這個設定的實測值，
->   不是 `STATUS_BASE_MAX_BYTES = 728` 對應的最壞情況）。
-> - **擋不住 21 台以上**：`maxEntries` 是 25，21~25 台仍不會截斷；
+>   不是 `STATUS_BASE_MAX_BYTES = 800` 對應的最壞情況）。
+> - **擋不住 21 台以上**：`maxEntries` 是 24，21~24 台仍不會截斷；
 >   而名冊硬上限 `HO_ESPNOW_MAX_SLAVES` 是 20，所以
 >   **`slaves_truncated` 這條執行期路徑至今零覆蓋，本項也不覆蓋它。**
 

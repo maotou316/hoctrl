@@ -267,7 +267,7 @@ Task 3、4、5 三個 Task 全程都沒有在 C3 上跑過 OTA 的任何一步�
 - 本次開機**已經連上過** broker（序列埠有出現過 `[MQTT] 已連線 …`），
   但 `mqtt buffer` 不是 `3840`。
 - 出現 `⚠ [MQTT] slaves 陣列被截斷：名冊 20 台，只放得下 <n> 台`
-  —— 執行期上限 `maxEntries` 算出來是 **25**（`(3584-1-728-11)/112 = 25`），
+  —— 執行期上限 `maxEntries` 算出來是 **24**（`(3584-1-800-11)/112 = 24`），
   20 台不該被截斷。
 
 **【觀察項，不是失敗判定】**
@@ -290,7 +290,7 @@ Task 3、4、5 三個 Task 全程都沒有在 C3 上跑過 OTA 的任何一步�
 > - **擋得住**：ArduinoJson 在「20 台 ＋ 最壞 `ota` 物件」下的**實際**序列化長度
 >   超出 `statusBuf`。這是整條容量推演鏈上**第一次**被真正量到。
 > - **擋不住悲觀情境。** `<N>` 量的是**你這台當下設定**的基礎欄位，而
->   `STATUS_BASE_MAX_BYTES = 728`（480＋120＋128）留的是最壞情況
+>   `STATUS_BASE_MAX_BYTES = 800`（480＋120＋128＋72）留的是最壞情況
 >   （63 字元的自訂 MQTT 伺服器位址 ＋ 長 SSID）。
 >   **短 SSID、沒設自訂伺服器的板子量出來會樂觀好幾百 bytes** ——
 >   PASS 只代表「這台這個設定放得下」，**不代表悲觀上界成立**。
@@ -299,7 +299,7 @@ Task 3、4、5 三個 Task 全程都沒有在 C3 上跑過 OTA 的任何一步�
 >   `fakeota` 灌的是 `2031616`（7 位）。真正最壞的 10 位不在本項覆蓋範圍內
 >   （原始碼的註釋已把這件事寫明，說 128 這個數字「不是被完整證明過的」）。
 > - **擋不住 `target` 的逃逸字元** —— 那是前提 (3)，由 **D8** 覆蓋。
-> - **擋不住 21 台以上**：`maxEntries` 是 25，而名冊硬上限 `HO_ESPNOW_MAX_SLAVES` 是 20，
+> - **擋不住 21 台以上**：`maxEntries` 是 24，而名冊硬上限 `HO_ESPNOW_MAX_SLAVES` 是 20，
 >   所以 `slaves_truncated` 這條執行期路徑至今**零覆蓋**，本項也不覆蓋它。
 
 **收尾**：**先不要重開機** —— D2 要接著在同一個狀態下做。
@@ -318,7 +318,7 @@ Task 3、4、5 三個 Task 全程都沒有在 C3 上跑過 OTA 的任何一步�
 > `Serial.printf("[測試] 狀態 JSON 實際 %u bytes／statusBuf %u／mqtt buffer %u（名冊 %d 台）\n", …)`；
 > 常數宣告區的 `const size_t STATUS_BUF_SIZE = 3584;`／
 > `const size_t MQTT_BUFFER_SIZE = 3840;`／`const size_t STATUS_OTA_MAX_BYTES = 128;`／
-> `STATUS_BASE_MAX_BYTES`（＝ 480 + 120 + 128 = 728）；
+> `STATUS_BASE_MAX_BYTES`（＝ 480 + 120 + 128 + 72 = 800）；
 > `ho_master1.ino` 的 `⚠ [MQTT] slaves 陣列被截斷：名冊 %d 台，只放得下 %d 台`；
 > `ho_master1.ino` 的 `otaProgressPercent()` 之 `if (otaPhase == OTA_IDLE) return 0;`；
 > `ho_master1.ino` 的 `fakeOtaForCapacityTest()` 之
