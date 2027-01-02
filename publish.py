@@ -185,7 +185,7 @@ def check_no_public_secret(project_dir):
     注意 /cfw/ 本身也不設 token（後台 controller-firmware-hosting.md），網址格式可預測，
     「擋公開網址」擋的是 GitHub Release 這種會被搜尋、列出的地方，不是讓 .bin 變成拿不到。
 
-    它擋不住什麼：只看 secrets.h 這個檔名與這兩個巨集；把秘密值寫死在 .ino 或改用別的
+    它擋不住什麼：只看 secrets.h 這個檔名與這三個巨集（含預設 WiFi 密碼）；把秘密值寫死在 .ino 或改用別的
     檔名都擋不住。另外沒有 secrets.h 時照常發佈，那份韌體只會用公共 broker。
     """
     path = os.path.join(project_dir, 'secrets.h')

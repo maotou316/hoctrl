@@ -19,7 +19,7 @@ paths:
 - **`/cfw/` 也不是祕密**：不設 token、網址格式固定（`/cfw/<型號>/<型號>_v<版號>.bin`），`update:` 指令的網址
   又會經過公共 broker 明文傳送。後端已接受這個風險（`holucam_backend/.claude/rules/mqtt-device-account.md`：
   秘密值外流就換新值、發新版）。它擋的是「被 GitHub 搜尋、列出」，不是「拿不到」。
-- `check_no_public_secret()` **擋不住什麼**：只看 `secrets.h` 這個檔名與兩個巨集；
+- `check_no_public_secret()` **擋不住什麼**：只看 `secrets.h` 這個檔名與三個巨集（含 `DEFAULT_WIFI_PASS`）；
   把秘密值寫死在 `.ino` 或改用別的檔名都擋不住。看不懂的寫法一律當成有值（fail-closed）。
 
 ## ACL：沒有權限的發佈不會回錯誤

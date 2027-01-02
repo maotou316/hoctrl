@@ -5489,7 +5489,7 @@ void smartConnect() {
 
 // 連在公共 broker 時，每 10 分鐘（以及剛對時完成時）試著回自架 broker。
 // 先用 TCP 探測，通了才斷線；之後由 loop() 的重連流程從自架那台開始連。
-// 配對、點動、群組指令、OTA 進行中不換台，避免打斷（點動靠 loop() 放開，阻塞會把它拖長）。
+// 配對、點動、群組指令、OTA 進行中不換台，避免打斷（點動靠 maintainEspNow() 放開，阻塞會把它拖長）。
 // 擋不住什麼：TCP 通了但 TLS 或帳號失敗時，會多離線一輪（約 10~20 秒）再回公共 broker。
 // 子設備在舊 broker 上的 retained online 也不清：補發離線會讓後端誤判子設備斷線。
 void maybeReturnToSelfHosted() {
